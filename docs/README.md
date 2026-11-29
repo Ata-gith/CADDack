@@ -649,3 +649,52 @@ thing being argued against.
 
 ESOL is small and skews drug-like. Inorganics, salts and polymers are outside
 its scope by construction, which is why the gauge exists.
+
+## Inverse design: given a pocket, what should sit in it
+
+A generator is a much harder thing to evaluate than a predictor, so the target,
+the metric and the baselines were built first, before any model.
+
+**The target is a pharmacophore, not a molecule.** A ligand is reduced to its
+typed interaction points — donor, acceptor, anion, cation, aromatic, hydrophobe —
+which is a median of 20 points against 396 pocket atoms, with no bonds or
+valences to keep legal. That makes a model small enough to train on four CPU
+cores, and directly checkable: the true ligand's points are known for every
+held-out complex.
+
+**The pocket gives the location away.** PDBbind carves each pocket out as the
+residues near its ligand, so the pocket file already says where the ligand is:
+the pocket centroid sits a median **2.19 Å** from the ligand centroid, inside the
+ligand's own radius of gyration 74% of the time, against 10.23 Å for a random
+pocket atom. Any model conditioned on such a pocket is handed the hardest part,
+so every baseline below is handed it too.
+
+**The metric is type-aware, in two directions.** Recall rewards covering the true
+points and is gamed by proposing many; precision rewards proposing only real ones
+and is gamed by proposing one. A test carpets the pocket with a 1.5 Å grid of all
+six types: recall goes to 1.00 and precision to 0.011, F1 0.023. If that ever
+passes, the metric has stopped being a target worth hitting.
+
+**The baselines.** Three seeds, pockets of near-identical shape held out together
+so no test pocket is scored against its own twin:
+
+| baseline | F1 | recall | precision | chamfer (Å) |
+|---|---|---|---|---|
+| every point on the pocket centroid | 0.074 ± 0.011 | 0.052 | 0.198 | 3.16 |
+| random points in the cavity | 0.258 ± 0.004 | 0.279 | 0.261 | 1.60 |
+| **true count and types, random positions** | **0.322 ± 0.004** | 0.328 | 0.325 | 1.59 |
+| nearest training pocket's points, copied | 0.239 ± 0.021 | 0.246 | 0.242 | 2.66 |
+
+Three things follow. Stacking everything on the centroid fails, so the location
+leak alone is not enough. **Scattering points at random in the cavity already
+scores 0.258** — the pocket's open space is small, and 49% of real points are
+hydrophobes, so guessing is not as bad as it sounds. And retrieval is *worse*
+than random scatter: copying a similar pocket's points without structural
+alignment is actively unhelpful.
+
+So a model has to clear **0.258** to show it learned anything at all, and
+**0.322** — the oracle that is told the composition and only has to place the
+points — to show it learned geometry rather than counting.
+
+Reproduce with `scripts/build_pharmacophore_data.py` then
+`scripts/pharmacophore_baselines.py`.
