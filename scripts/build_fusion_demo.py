@@ -26,6 +26,7 @@ import json
 import math
 import os
 import pickle
+import statistics
 import time
 from pathlib import Path
 
@@ -350,6 +351,11 @@ def main(argv=None) -> int:
                          "only, never a pK for a pose nobody measured.")
     ap.add_argument("--decoy-shift", type=float, default=3.0,
                     help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--pose-controls", type=int, default=4,
+                    help="untrained twins averaged for the pose-discrimination "
+                         "control. One is not enough: a single twin's margin "
+                         "ranged over 2.5 pK across measured inits, which swamps "
+                         "the effect being corrected for.")
     ap.add_argument("--pretrain-general", action="store_true",
                     help="pretrain on the general set before fine-tuning on "
                          "refined. The cache holds 8139 general-set complexes "
@@ -820,19 +826,31 @@ def main(argv=None) -> int:
     def _pose_scores(net, mode):
         correct, gap, n = 0, 0.0, 0
         net.eval()
+        # A generator reseeded to the same value for every network, so the
+        # trained model and each untrained control are judged on the *same*
+        # decoy poses. Without it each call draws fresh rotations and the
+        # model-minus-control difference carries the difference between two
+        # random decoy sets as well as the difference between two networks.
+        gen = None
         with torch.no_grad():
             for lig_b, geo_b in test_loader:
                 native = geo_b.pos
+                if gen is None:
+                    # Seeded once per call, not per batch: the draws advance
+                    # across batches so each complex gets its own perturbation,
+                    # while the whole sequence repeats for the next network.
+                    gen = torch.Generator(device=native.device)
+                    gen.manual_seed(20_260_101)
                 mu_native, _ = net(lig_b, geo_b)
                 n_graphs = int(geo_b.batch.max()) + 1
                 if mode == "translate":
                     moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
                                             n_graphs, shift=args.decoy_shift,
-                                            max_angle=0.0)
+                                            max_angle=0.0, generator=gen)
                 else:
                     moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
                                             n_graphs, shift=0.0,
-                                            max_angle=math.pi)
+                                            max_angle=math.pi, generator=gen)
                 geo_b.pos = moved
                 mu_decoy, _ = net(lig_b, geo_b)
                 geo_b.pos = native
@@ -841,34 +859,57 @@ def main(argv=None) -> int:
                 n += int(mu_native.numel())
         return correct / max(n, 1), gap / max(n, 1) * y_std
 
-    # An untrained twin of the same architecture, as a control. Necessary
-    # because accuracy on this test saturates for a reason that has nothing to
-    # do with learning: perturbing a ligand weakens its contact pattern, a
-    # readout that pools over contacts falls when it does, and so the native
-    # pose "wins" on nearly every complex even at random initialisation. The
-    # content is therefore in the *margin*, and only in how much of the margin
-    # survives subtracting this baseline.
-    control = FusionAffinityNet.build(
-        ligand_in_channels=lig_in, ligand_edge_dim=7, hidden_channels=args.hidden,
-        num_gine_layers=3, num_geo_interactions=2, num_rbf=24, cutoff=6.0,
-        geo_node_feat_dim=geo_feat_dim, geo_readout=args.geo_readout,
-        bayesian_towers=args.bayesian_towers, global_feat_dim=n_vina,
-        fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
-        deterministic_head=args.deterministic_head,
-        bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma,
-        dropout=args.dropout)
+    # Untrained twins of the same architecture, as a control. A control is
+    # needed because the test has an architectural bias: perturbing a ligand
+    # changes its contact pattern, and a readout that pools over contacts moves
+    # when it does, so an untrained net is not neutral between the two poses.
+    #
+    # One twin is not enough. Measured over six runs, a single untrained twin
+    # scored anywhere from 0.139 to 0.805 accuracy, with margins from -1.04 to
+    # +1.43 pK -- the sign depends on which way the random head weights happen
+    # to point. Subtracting one draw of a quantity that noisy adds about a pK of
+    # noise to `learned_margin_pk` rather than removing a bias, which is why
+    # several twins are averaged and the spread is reported alongside. Read
+    # `untrained_margin_sd` before trusting `learned_margin_pk`: if it is of the
+    # same order as the margin, the corrected number carries no information and
+    # the raw `acc` against chance (0.5) and `margin_pk` against zero are the
+    # honest readings.
+    controls = []
+    for k in range(args.pose_controls):
+        # `init_seed` is the resolved value; args.init_seed may be None.
+        torch.manual_seed(10_000 + 97 * k + init_seed)
+        controls.append(FusionAffinityNet.build(
+            ligand_in_channels=lig_in, ligand_edge_dim=7, hidden_channels=args.hidden,
+            num_gine_layers=3, num_geo_interactions=2, num_rbf=24, cutoff=6.0,
+            geo_node_feat_dim=geo_feat_dim, geo_readout=args.geo_readout,
+            bayesian_towers=args.bayesian_towers, global_feat_dim=n_vina,
+            fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
+            deterministic_head=args.deterministic_head,
+            bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma,
+            dropout=args.dropout))
 
-    pose = {}
+    pose = {"n_controls": len(controls)}
     for mode in ("translate", "rotate"):
         acc, gap = _pose_scores(model, mode)
-        c_acc, c_gap = _pose_scores(control, mode)
+        c = [_pose_scores(net, mode) for net in controls]
+        c_accs = [a for a, _ in c]
+        c_gaps = [g for _, g in c]
+        c_acc = sum(c_accs) / len(c_accs)
+        c_gap = sum(c_gaps) / len(c_gaps)
+        # None, not NaN, with a single control: the bundle is written with
+        # allow_nan=False so a NaN here would abort the whole run at the last
+        # step, after an hour of training.
+        c_sd = statistics.stdev(c_gaps) if len(c_gaps) > 1 else None
         pose[mode] = {"acc": round(acc, 4), "margin_pk": round(gap, 4),
                       "untrained_acc": round(c_acc, 4),
                       "untrained_margin_pk": round(c_gap, 4),
+                      "untrained_margin_sd": None if c_sd is None else round(c_sd, 4),
                       "learned_margin_pk": round(gap - c_gap, 4)}
         print(f"  pose ({mode}): native preferred {acc:.3f} of complexes "
-              f"(untrained twin {c_acc:.3f}), margin {gap:+.3f} pK "
-              f"(untrained {c_gap:+.3f}, learned {gap - c_gap:+.3f})")
+              f"(chance 0.500), margin {gap:+.3f} pK; "
+              f"{len(controls)} untrained twins {c_acc:.3f} / {c_gap:+.3f}"
+              f"+-{'n/a' if c_sd is None else format(c_sd, '.3f')} pK, "
+              f"learned {gap - c_gap:+.3f}")
 
     showcase = pick_showcase(records, args.n_structures)
     by_id = {ex.pdb_id: ex for ex in test_kept}
@@ -897,6 +938,7 @@ def main(argv=None) -> int:
                          "pose_jitter": args.pose_jitter,
                          "decoy_margin": args.decoy_margin,
                          "decoy_shift": args.decoy_shift,
+                         "pose_controls": args.pose_controls,
                          "pretrain_general": bool(pretrain_pairs),
                          "pretrain_size": len(pretrain_pairs),
                          "n_train": n_train},
