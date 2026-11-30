@@ -548,6 +548,145 @@ losing training data needs out-of-fold predictions across a k-fold split of the
 training set, which costs k trainings; that is the version worth building if the
 compression is revisited.
 
+### Six candidate improvements, measured against a seed-noise floor
+
+Six changes were implemented and measured: richer ligand atom typing and
+extended geometry node features, the similarity page's ECFP4 fingerprint as a
+third tower, validation-based checkpoint selection, a deterministic head and
+ensemble aggregation, pose jitter plus a decoy margin loss, and general-set
+pretraining with scaffold and pocket leakage filters. All are off by default,
+each behind its own flag.
+
+**First, the measuring stick.** Three runs differing only in initialisation gave
+r 0.658, 0.636 and 0.683: a standard deviation of **0.024**. That is large
+enough to have manufactured most of the effects chased earlier in this document,
+so arms below are read as *paired* differences at matched split seeds, never as
+differences of means at n=3.
+
+**The fingerprint tower costs accuracy, and costs more than accuracy.** The
+prediction was that it would help, because fingerprints plus interaction terms
+beat either alone in a random forest at p=0.006. Paired at three seeds:
+
+| seed | baseline r | `--fp-bits 1024` r | Δ |
+|---|---|---|---|
+| 0 | 0.665 | 0.619 | −0.046 |
+| 1 | 0.650 | 0.615 | −0.035 |
+| 2 | 0.683\* | 0.640 | −0.043 |
+
+\*`--kl-weight 0` run, within 0.014 of the matched baseline at both other seeds.
+
+Mean −0.041 with a paired scatter of 0.006, so this is settled rather than
+suggestive. The forest gains from fingerprints because bagging and feature
+subsampling regularise it hard, whereas the fingerprint tower takes the network
+from 524,346 parameters to 737,594 — a 41% increase, on 2,959 training
+complexes — and buys more memorising. The same lesson as
+`--kl-weight 0`, which let training loss fall 10× further and changed test r by
+−0.007: **extra fitting capacity in this regime goes into the training set.**
+
+The worse cost shows up in the pose test below — fingerprints are a route to the
+affinity that never touches a coordinate, so the head leans on them and geometry
+stops mattering.
+
+**Richer features: no effect.** Ten one-hot elements, four hybridisation slots,
+donor and acceptor flags, Gasteiger charge and Crippen logP per ligand atom,
+plus donor/acceptor and two burial shells per geometry node — 18 extra features
+per atom. Paired: +0.015 at seed 1, −0.008 at seed 0, mean +0.004. Opposite
+signs, well inside the noise floor. The model is not short of features.
+
+### Can the network tell a crystal pose from a wrong one?
+
+Every training complex is a crystal structure, so nothing in the objective says
+that *geometry* is what makes a pose good. The model can reach a low training
+loss by reading affinity off ligand identity, which the descriptor and
+fingerprint paths do better anyway. That is harmless while it only ever scores
+crystal poses and fatal the moment it scores a generated one — which is exactly
+what the pocket-to-ligand generator needs from it.
+
+The test: rigidly displace each test ligand inside its own pocket, leaving node
+features untouched so native and decoy differ *only* in coordinates, and ask how
+often the crystal pose scores higher.
+
+**Two things had to be fixed before the numbers meant anything.**
+
+*The control was noise.* Perturbing a ligand changes its contact pattern, and a
+readout that pools over contacts moves when it does, so an untrained network is
+not neutral between the two poses. A single untrained twin was used to subtract
+that bias — and across six runs a single twin scored anywhere from 0.139 to
+0.805 accuracy, with margins from −1.04 to +1.43 pK, the sign following wherever
+the random head weights happened to point. One arm came out with a "learned"
+margin of −1.44 pK purely from its control draw. `--pose-controls` now averages
+four twins and reports `untrained_margin_sd` beside the correction. Read that sd
+first: if it is the size of the margin, the corrected number says nothing.
+
+*Model and control were judged on different decoys.* Each scoring pass drew
+fresh random rotations, so the difference between two networks carried the
+difference between two random decoy sets as well. A generator seeded once per
+pass fixes it.
+
+**With that in place, the baseline has no learned pose sensitivity at all:**
+
+| | translate acc | margin |
+|---|---|---|
+| untrained twins (n=4) | 0.685 | +0.479 ± 0.169 pK |
+| baseline, trained | 0.658 | +0.201 pK |
+
+The trained baseline is *worse* than its own untrained architecture at preferring
+native poses. Its 0.67 looks like discrimination only if compared against chance
+0.5; the right reference is the architectural bias, and against that it is level
+or slightly behind. Training on crystal poses alone teaches the model nothing
+about pose. The fingerprint arm lands at 0.42 — further below the bias, because
+coordinates matter even less once there is a fingerprint to read.
+
+**The decoy margin loss is the one change that worked.** `--decoy-margin 0.5`
+adds a hinge requiring the crystal pose to outscore a rigidly displaced one by a
+margin, asserting an ordering only and never a pK for a pose nobody measured. At
+seed 1 it cost nothing in affinity (r 0.657 against 0.650) and transformed the
+pose response:
+
+| displacement | baseline acc / margin | `--decoy-margin 0.5` acc / margin |
+|---|---|---|
+| 0.25 Å | 0.451 / −0.01 pK | 0.622 / +0.07 pK |
+| 0.50 Å | 0.592 / +0.05 | 0.793 / +0.31 |
+| 1.0 Å | 0.604 / +0.09 | **0.955 / +1.52** |
+| 2.0 Å | 0.631 / +0.16 | 0.997 / +11.9 |
+| 3.0 Å | 0.669 / +0.22 | 0.999 / +32.8 |
+| 5.0 Å | 0.686 / +0.38 | 1.000 / +72.4 |
+
+Accuracy near 1.0 against the trained decoy would prove little on its own: the
+training and test decoys come from the same displacement, so only the complexes
+are held out, not the perturbation. That is what `--pose-sweep` is for, and it
+answers the objection. Training showed decoys at **3 Å only**, yet the response
+is a smooth monotone ramp from 0.25 Å to 5 Å and from 11° to 180°. Nothing told
+the model that 1 Å should cost less than 3 Å; that ordering is emergent, and it
+is the property that ranking near-native docked poses actually requires.
+
+Two honest limits. The magnitude is unphysical — 72 pK at 5 Å, growing
+superlinearly, because displaced coordinates fall off the training manifold and
+the network extrapolates without bound. The output is a ranking over poses of
+one complex, never a pK for a non-crystal pose. And this is one seed; the second
+margin arm was lost when its batch hit a time limit.
+
+**Not yet measured:** general-set pretraining (`--pretrain-general`), validation
+checkpoint selection (`--val-frac`), and a same-initialisation deep ensemble.
+The pretraining path is worth noting for a trap it already sprang: the Vina term
+cache held only the 3,699 refined ids, and a complex with no terms is dropped
+silently, so the entire general-set pool was discarded and the stage trained on
+nothing while printing a pool size and an epoch count. It would have produced a
+confident "pretraining doesn't help". The cache is now topped up for every needed
+id, and the stage refuses to run if more than half its pool is missing.
+
+A note on the leakage filters built for it, which is useful independently.
+Filtering the 8,139 general-set complexes against the seed-0 test set:
+
+| filter | dropped | pool left |
+|---|---|---|
+| shares a test ligand scaffold | 293 | 7,846 |
+| + shares a test pocket (Jaccard ≥ 0.5) | +1,887 | **5,959** |
+
+Protein overlap in PDBbind is **six times more pervasive than ligand overlap**,
+so a scaffold split alone does not control it. Both filters are needed, and the
+pocket one is the expensive half of the leak.
+
 ## Scoring an uploaded pose
 
 The affinity page takes a receptor and a docked ligand as PDBQT and scores them
