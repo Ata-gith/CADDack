@@ -107,3 +107,120 @@ def test_aggregate_ignores_the_complexes_that_scored_nan():
     out = aggregate(rows)
     assert out["precision"] == 1.0 and out["chamfer"] == 0.0
     assert out["recall"] == 0.5 and out["n_complexes"] == 2
+
+
+def _rotation(torch, seed=0):
+    torch.manual_seed(seed)
+    q, _ = torch.linalg.qr(torch.randn(3, 3))
+    if torch.det(q) < 0:
+        q[:, 0] *= -1
+    return q
+
+
+def test_denoiser_is_rotation_equivariant_to_machine_precision():
+    """Rotate the pocket and the points, and the predicted displacement must
+    rotate with them exactly. PDBbind structures sit in arbitrary crystal
+    frames, so without this the model would have to learn every orientation
+    separately from 2,959 pockets.
+
+    This caught two real bugs. torch.cdist's default path expands distances
+    through a matrix multiply and is only rotation-invariant to about 1e-7; a
+    hard distance cutoff then turned that into an O(1) error by flipping edges
+    on and off. Measured invariance error was 0.16 before the fix.
+    """
+    torch = pytest.importorskip("torch")
+    torch.set_default_dtype(torch.float64)
+    try:
+        from caddack.denovo.egnn import Denoiser, PocketEncoder
+
+        torch.manual_seed(0)
+        enc = PocketEncoder.build(hidden=32, layers=2)
+        den = Denoiser.build(hidden=32, layers=2)
+        for m in den.coord:                      # zero-init would make this trivial
+            torch.nn.init.normal_(m[-1].weight, std=0.3)
+        for m in den.coord_k:
+            torch.nn.init.normal_(m[-1].weight, std=0.3)
+
+        pos = torch.randn(40, 3)
+        el = torch.randint(0, 10, (40,))
+        z = torch.randn(10, 9)
+        t = torch.tensor(300)
+        q = _rotation(torch, 1)
+
+        out = den(z, t, pos, enc(pos, el))
+        zr = z.clone()
+        zr[:, :3] = z[:, :3] @ q.T
+        out_r = den(zr, t, pos @ q.T, enc(pos @ q.T, el))
+
+        coord_err = (out_r[:, :3] - out[:, :3] @ q.T).abs().max().item()
+        type_err = (out_r[:, 3:] - out[:, 3:]).abs().max().item()
+        assert coord_err < 1e-10, f"coordinate equivariance error {coord_err:.2e}"
+        assert type_err < 1e-10, f"type invariance error {type_err:.2e}"
+        # The check must be able to fail, or it proves nothing.
+        nudged = (out[:, :3] + 0.1) @ q.T
+        assert (out_r[:, :3] - nudged).abs().max().item() > 1e-3
+    finally:
+        torch.set_default_dtype(torch.float32)
+
+
+def test_pocket_and_points_share_one_coordinate_scale():
+    """Points are divided by POSITION_SCALE for the diffusion. The pocket must be
+    divided by the same number, or every point-pocket distance, radial basis and
+    cutoff is computed across a 3.34x mismatch -- a bug that left the
+    conditioning meaningless while the training loss still fell."""
+    from caddack.denovo.schedule import POSITION_SCALE, encode, encode_pocket
+
+    pts = np.array([[3.34, 0.0, 0.0]])
+    assert np.allclose(encode(pts, np.array([0]), 6)[:, :3], encode_pocket(pts))
+    assert np.allclose(encode_pocket(pts), pts / POSITION_SCALE)
+
+
+def test_the_sampler_reconstructs_when_handed_the_true_noise():
+    """Drive the sampler with a perfect epsilon oracle. If this cannot recover
+    z0, the sampler is wrong and no amount of training would fix it."""
+    torch = pytest.importorskip("torch")
+    from caddack.denovo import N_FAMILIES, Pharmacophore, score
+    from caddack.denovo.diffusion import Z0_CLIP, encode_points
+    from caddack.denovo.schedule import cosine_schedule, decode
+
+    sch = cosine_schedule(200)
+    rng = np.random.default_rng(0)
+    truth = Pharmacophore(rng.normal(0, 3.0, (12, 3)), rng.integers(0, N_FAMILIES, 12))
+    z0 = encode_points(truth.pos, truth.types, torch)
+    torch.manual_seed(0)
+
+    ts = np.linspace(sch.T - 1, 0, 50).round().astype(int)
+    z = torch.randn(len(truth), 3 + N_FAMILIES)
+    for i, t in enumerate(ts):
+        ab = float(sch.alpha_bar[t])
+        eps = (z - np.sqrt(ab) * z0) / np.sqrt(1.0 - ab)       # the oracle
+        z0h = ((z - np.sqrt(1 - ab) * eps) / np.sqrt(ab)).clamp(-Z0_CLIP, Z0_CLIP)
+        if i + 1 < len(ts):
+            abp = float(sch.alpha_bar[ts[i + 1]])
+            z = np.sqrt(abp) * z0h + np.sqrt(1 - abp) * eps
+        else:
+            z = z0h
+    pos, typ = decode(z.numpy(), N_FAMILIES)
+    assert score(Pharmacophore(pos, typ), truth)["f1"] == 1.0
+
+
+def test_the_model_is_handed_the_no_information_estimate():
+    """With a unit-variance prior the best guess knowing nothing about z0 is
+    sqrt(1 - alpha_bar) * z_t. Passing it keeps the coordinate head, which has no
+    identity path, from having to learn 'echo your input': without it the model
+    scored 190x worse than echoing at the noisiest steps, exactly where
+    recovering z0 amplifies the error thirtyfold."""
+    torch = pytest.importorskip("torch")
+    from caddack.denovo.egnn import Denoiser, PocketEncoder
+
+    torch.manual_seed(0)
+    enc = PocketEncoder.build(hidden=16, layers=1)
+    den = Denoiser.build(hidden=16, layers=1)
+    pos = torch.randn(20, 3)
+    el = torch.randint(0, 10, (20,))
+    ph = enc(pos, el)
+    z = torch.randn(6, 9)
+    with torch.no_grad():
+        base = den(z, torch.tensor(400), pos, ph)
+        with_b = den(z, torch.tensor(400), pos, ph, 0.9)
+    assert torch.allclose(with_b, base + 0.9 * z, atol=1e-5)
