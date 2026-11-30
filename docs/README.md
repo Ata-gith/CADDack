@@ -639,32 +639,55 @@ coordinates matter even less once there is a fingerprint to read.
 
 **The decoy margin loss is the one change that worked.** `--decoy-margin 0.5`
 adds a hinge requiring the crystal pose to outscore a rigidly displaced one by a
-margin, asserting an ordering only and never a pK for a pose nobody measured. At
-seed 1 it cost nothing in affinity (r 0.657 against 0.650) and transformed the
-pose response:
-
-| displacement | baseline acc / margin | `--decoy-margin 0.5` acc / margin |
-|---|---|---|
-| 0.25 Å | 0.451 / −0.01 pK | 0.622 / +0.07 pK |
-| 0.50 Å | 0.592 / +0.05 | 0.793 / +0.31 |
-| 1.0 Å | 0.604 / +0.09 | **0.955 / +1.52** |
-| 2.0 Å | 0.631 / +0.16 | 0.997 / +11.9 |
-| 3.0 Å | 0.669 / +0.22 | 0.999 / +32.8 |
-| 5.0 Å | 0.686 / +0.38 | 1.000 / +72.4 |
-
+margin, asserting an ordering only and never a pK for a pose nobody measured.
 Accuracy near 1.0 against the trained decoy would prove little on its own: the
 training and test decoys come from the same displacement, so only the complexes
 are held out, not the perturbation. That is what `--pose-sweep` is for, and it
-answers the objection. Training showed decoys at **3 Å only**, yet the response
-is a smooth monotone ramp from 0.25 Å to 5 Å and from 11° to 180°. Nothing told
-the model that 1 Å should cost less than 3 Å; that ordering is emergent, and it
-is the property that ranking near-native docked poses actually requires.
+answers the objection. Translating by a range of distances, three seeds each:
 
-Two honest limits. The magnitude is unphysical — 72 pK at 5 Å, growing
-superlinearly, because displaced coordinates fall off the training manifold and
-the network extrapolates without bound. The output is a ranking over poses of
-one complex, never a pK for a non-crystal pose. And this is one seed; the second
-margin arm was lost when its batch hit a time limit.
+| displacement | baseline acc / margin | `--decoy-margin 0.5` acc / margin |
+|---|---|---|
+| 0.25 Å | 0.451 / −0.01 pK | 0.609–0.731 / +0.04 to +0.09 pK |
+| 0.50 Å | 0.592 / +0.05 | 0.700–0.786 / +0.13 to +0.31 |
+| 1.0 Å | 0.604 / +0.09 | **0.888–0.955 / +0.73 to +1.52** |
+| 2.0 Å | 0.631 / +0.16 | 0.991–0.999 / +7.2 to +11.9 |
+| 3.0 Å | 0.669 / +0.22 | 0.993–1.000 / +17.7 to +32.4 |
+| 5.0 Å | 0.686 / +0.38 | 0.997–1.000 / +32.9 to +76.3 |
+
+Training showed decoys at **3 Å only**, yet the response is a smooth monotone
+ramp from 0.25 Å to 5 Å, and from 11° to 180° in rotation, in all three runs.
+Nothing told the model that 1 Å should cost less than 3 Å; that ordering is
+emergent, and it is the property that ranking near-native docked poses requires.
+In the band docking actually operates in, ≤2 Å, accuracy goes from 0.60 to 0.89
+and above.
+
+**It is not free, though, and the first seed measured was the flattering one.**
+Paired against matched baselines:
+
+| seed | Δr | Δ MAE | Δ R² | Δ span |
+|---|---|---|---|---|
+| 0 | −0.022 | **+0.180** | **−0.173** | +0.065 |
+| 1 | +0.007 | −0.010 | +0.009 | +0.068 |
+| 2 | −0.041 | +0.045 | −0.047 | +0.021 |
+
+Mean Δr is −0.019 with a paired scatter of 0.024, so about 1.4 standard errors:
+a cost somewhere between nothing and 0.04, not separable from the noise floor at
+three seeds. Reporting it as free, as the single seed-1 run suggested, was wrong.
+
+The MAE and R² damage has a visible mechanism, and it is scale error rather than
+lost ranking. **Prediction spread rose in all three runs**, by 0.02 to 0.07.
+The MSE-optimal spread is `r`, around 0.65; the baselines sit just under it at
+0.59–0.62, and the margin runs sit at or above it, worst at seed 0 with span
+0.685 against r 0.643. Driving decoy scores far negative stretches the output
+scale past the point where shrinkage helps, and MAE and R² both punish scale
+error while r ignores it. That is recoverable by the linear rescale discussed
+above; the ranking cost is the part that is not.
+
+One limit stands whatever the seed: the magnitude is unphysical — up to 76 pK at
+5 Å, growing superlinearly, because displaced coordinates fall off the training
+manifold and the network extrapolates without bound. The output is a ranking over
+poses of one complex, never a pK for a non-crystal pose, which is exactly the
+claim the hinge is built to make and no more.
 
 **Not yet measured:** general-set pretraining (`--pretrain-general`), validation
 checkpoint selection (`--val-frac`), and a same-initialisation deep ensemble.
