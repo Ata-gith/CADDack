@@ -351,6 +351,11 @@ def main(argv=None) -> int:
                          "only, never a pK for a pose nobody measured.")
     ap.add_argument("--decoy-shift", type=float, default=3.0,
                     help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--pose-sweep", action="store_true",
+                    help="also score decoys over a range of displacements. "
+                         "Distinguishes a pose scorer, which penalises smoothly "
+                         "with distance, from a detector that only notices that "
+                         "coordinates were perturbed at all.")
     ap.add_argument("--pose-controls", type=int, default=4,
                     help="untrained twins averaged for the pose-discrimination "
                          "control. One is not enough: a single twin's margin "
@@ -823,7 +828,7 @@ def main(argv=None) -> int:
     # margin, on essentially every complex. The rotation-only decoy keeps the
     # ligand centred where it was, so the contact count barely changes and the
     # model has to judge the arrangement. That is the number to read.
-    def _pose_scores(net, mode):
+    def _pose_scores(net, shift, max_angle):
         correct, gap, n = 0, 0.0, 0
         net.eval()
         # A generator reseeded to the same value for every network, so the
@@ -843,14 +848,9 @@ def main(argv=None) -> int:
                     gen.manual_seed(20_260_101)
                 mu_native, _ = net(lig_b, geo_b)
                 n_graphs = int(geo_b.batch.max()) + 1
-                if mode == "translate":
-                    moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
-                                            n_graphs, shift=args.decoy_shift,
-                                            max_angle=0.0, generator=gen)
-                else:
-                    moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
-                                            n_graphs, shift=0.0,
-                                            max_angle=math.pi, generator=gen)
+                moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
+                                        n_graphs, shift=shift,
+                                        max_angle=max_angle, generator=gen)
                 geo_b.pos = moved
                 mu_decoy, _ = net(lig_b, geo_b)
                 geo_b.pos = native
@@ -889,9 +889,10 @@ def main(argv=None) -> int:
             dropout=args.dropout))
 
     pose = {"n_controls": len(controls)}
-    for mode in ("translate", "rotate"):
-        acc, gap = _pose_scores(model, mode)
-        c = [_pose_scores(net, mode) for net in controls]
+    modes = {"translate": (args.decoy_shift, 0.0), "rotate": (0.0, math.pi)}
+    for mode, (shift, max_angle) in modes.items():
+        acc, gap = _pose_scores(model, shift, max_angle)
+        c = [_pose_scores(net, shift, max_angle) for net in controls]
         c_accs = [a for a, _ in c]
         c_gaps = [g for _, g in c]
         c_acc = sum(c_accs) / len(c_accs)
@@ -910,6 +911,40 @@ def main(argv=None) -> int:
               f"{len(controls)} untrained twins {c_acc:.3f} / {c_gap:+.3f}"
               f"+-{'n/a' if c_sd is None else format(c_sd, '.3f')} pK, "
               f"learned {gap - c_gap:+.3f}")
+
+    # How the penalty grows with how far the ligand was moved. This is the
+    # measurement that separates a pose scorer from an artefact detector, and
+    # it is the only one that speaks to the actual job of ranking docked poses.
+    #
+    # A model trained with --decoy-margin reaches ~1.0 accuracy against the
+    # decoy it was trained on, which proves nothing on its own: the training
+    # decoys and the test decoys come from the same displace_ligand call at the
+    # same shift, so only the complexes are held out, not the perturbation. The
+    # first margin run also opened a gap of +33 pK, far past the 1.0 standardised
+    # (~2 pK) hinge, which is not a physical binding-energy difference and hints
+    # that displaced coordinates simply fall off the training manifold and the
+    # network extrapolates without bound.
+    #
+    # So sweep the displacement. A pose scorer penalises smoothly: a 0.5 A error
+    # should cost far less than a 5 A one, because that monotone ramp is what
+    # ranking near-native poses requires. A detector is a step -- near zero at
+    # 0.5 A and already saturated by 1 A -- which would mean the model answers
+    # "were these coordinates tampered with" rather than "is this pose good",
+    # and is useless for choosing among plausible docked poses.
+    if args.pose_sweep:
+        sweep = {"translate_A": {}, "rotate_rad": {}}
+        for s in (0.25, 0.5, 1.0, 2.0, 3.0, 5.0):
+            acc, gap = _pose_scores(model, s, 0.0)
+            sweep["translate_A"][f"{s}"] = {"acc": round(acc, 4),
+                                            "margin_pk": round(gap, 4)}
+            print(f"  sweep translate {s:4.2f} A: acc {acc:.3f}  margin {gap:+.3f} pK")
+        for a in (math.pi / 16, math.pi / 8, math.pi / 4, math.pi / 2, math.pi):
+            acc, gap = _pose_scores(model, 0.0, a)
+            sweep["rotate_rad"][f"{a:.4f}"] = {"acc": round(acc, 4),
+                                               "margin_pk": round(gap, 4)}
+            print(f"  sweep rotate {math.degrees(a):5.1f} deg: acc {acc:.3f}  "
+                  f"margin {gap:+.3f} pK")
+        pose["sweep"] = sweep
 
     showcase = pick_showcase(records, args.n_structures)
     by_id = {ex.pdb_id: ex for ex in test_kept}
