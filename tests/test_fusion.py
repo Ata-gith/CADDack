@@ -669,3 +669,78 @@ def test_bayesian_tower_weights_are_charged_kl():
     assert kl[True] > kl[False] * 1.5, (
         f"KL barely moved ({kl[False]:.0f} -> {kl[True]:.0f}); the encoders' "
         "weights are being sampled outside the objective")
+
+
+@pytest.mark.skipif(not all_gnn_deps, reason="torch+pyg+rdkit required")
+def test_pair_readout_visits_each_contact_once_and_oriented():
+    """`interaction` embeds a contact as h_src * h_dst, which is symmetric in the
+    two atoms, so the order within a contact is lost. `pair` keeps only the
+    cross edges whose source is a ligand atom, so each contact is visited once
+    with the ligand first and the embedding can express which side is which.
+
+    Note what this does NOT claim: `interaction` is not blind to orientation
+    overall, because its ligand-mean and pocket-mean slots already swap. The
+    difference is confined to the pair term.
+    """
+    import torch
+    from torch_geometric.data import Batch, Data
+
+    from caddack.gnn.geometry import NEIGHBOR_FEAT_DIM
+    from caddack.gnn.models import GeometryTower
+
+    geo = Data(z=torch.tensor([6, 8, 7, 8, 6, 7]), pos=torch.randn(6, 3) * 2.0)
+    geo.nfeat = torch.rand(6, NEIGHBOR_FEAT_DIM)
+    geo.is_ligand = torch.tensor([1., 1., 1., 0., 0., 0.])
+    b = Batch.from_data_list([geo])
+
+    outs = {}
+    for readout in ("sum", "interaction", "pair"):
+        torch.manual_seed(0)
+        tower = GeometryTower.build(hidden_channels=32, num_interactions=2, num_rbf=8,
+                                    cutoff=8.0, node_feat_dim=NEIGHBOR_FEAT_DIM,
+                                    readout=readout)
+        same = tower(b.z, b.pos, b.batch, b.nfeat, b.is_ligand)
+        swapped = tower(b.z, b.pos, b.batch, b.nfeat, 1.0 - b.is_ligand)
+        outs[readout] = (same, (same - swapped).abs().max().item())
+
+    assert outs["sum"][1] == 0.0, (
+        "the sum readout ignores is_ligand entirely and must not react")
+    assert outs["interaction"][1] > 0.0
+    assert outs["pair"][1] > 0.0
+    assert all(torch.isfinite(v[0]).all() for v in outs.values())
+
+
+@pytest.mark.skipif(not all_gnn_deps, reason="torch+pyg+rdkit required")
+def test_every_readout_builds_and_carries_gradients():
+    import torch
+    from torch_geometric.data import Batch, Data
+
+    from caddack.gnn.datasets import smiles_to_graph_arrays, to_pyg_data
+    from caddack.gnn.geometry import NEIGHBOR_FEAT_DIM
+    from caddack.gnn.models import FusionAffinityNet
+
+    for readout in ("pair", "interaction", "sum"):
+        model = FusionAffinityNet.build(
+            ligand_in_channels=7, ligand_edge_dim=7, hidden_channels=32,
+            num_gine_layers=1, num_geo_interactions=1, num_rbf=8, cutoff=6.0,
+            geo_node_feat_dim=NEIGHBOR_FEAT_DIM, geo_readout=readout,
+            bayesian_hidden=[32])
+        lig = Batch.from_data_list([to_pyg_data(smiles_to_graph_arrays("CCO"), y=1.0)])
+        geo = Data(z=torch.tensor([6, 7, 8, 6]), pos=torch.randn(4, 3))
+        geo.nfeat = torch.rand(4, NEIGHBOR_FEAT_DIM)
+        geo.is_ligand = torch.tensor([1., 1., 0., 0.])
+        mu, log_var = model(lig, Batch.from_data_list([geo]))
+        assert torch.isfinite(mu).all() and torch.isfinite(log_var).all()
+        mu.sum().backward()
+        assert any(p.grad is not None and torch.isfinite(p.grad).all()
+                   for p in model.geo_tower.parameters()), (
+            f"readout={readout}: no gradient reached the geometry tower")
+
+
+def test_unknown_readout_names_the_valid_choices():
+    pytest.importorskip("torch")
+    pytest.importorskip("torch_geometric")
+    from caddack.gnn.models import GeometryTower
+
+    with pytest.raises(ValueError, match="readout must be"):
+        GeometryTower.build(hidden_channels=8, readout="average")

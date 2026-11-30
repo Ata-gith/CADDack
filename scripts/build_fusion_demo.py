@@ -214,7 +214,8 @@ def main(argv=None) -> int:
                     help="Give the encoders Gaussian weights too, not only the head. "
                          "Every MC draw then changes the representation, not just the "
                          "map applied to it. Costs KL on ~520k parameters.")
-    ap.add_argument("--geo-readout", choices=["interaction", "sum"], default="interaction",
+    ap.add_argument("--geo-readout", choices=["pair", "interaction", "sum"],
+                    default="interaction",
                     help="'interaction' pools over protein-ligand contacts; 'sum' "
                          "pools an undifferentiated bag of atoms, which is a "
                          "learned atom count and was matched by nine descriptors")

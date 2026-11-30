@@ -160,8 +160,9 @@ class GeometryTower:
         prior_sigma: float = 1.0,
     ):
         torch, nn, F, global_add_pool, radius_graph, scatter = _require_torch_geo()
-        if readout not in ("interaction", "sum"):
-            raise ValueError(f"readout must be 'interaction' or 'sum', got {readout!r}")
+        if readout not in ("pair", "interaction", "sum"):
+            raise ValueError(
+                f"readout must be 'pair', 'interaction' or 'sum', got {readout!r}")
 
         rbf_module = GaussianRBF.build(num_rbf=num_rbf, cutoff=cutoff)
 
@@ -223,11 +224,22 @@ class GeometryTower:
                 self.blocks = nn.ModuleList([_InteractionBlock() for _ in range(num_interactions)])
                 self.cutoff = cutoff
                 self.readout = readout
-                if readout == "interaction":
+                if readout in ("pair", "interaction"):
                     # One embedding per protein-ligand contact, from the two atom
                     # states and their separation.
+                    #
+                    # "interaction" multiplies the two atom states, which is
+                    # symmetric: it cannot tell a ligand carbon facing a pocket
+                    # oxygen from a ligand oxygen facing a pocket carbon. The
+                    # hand-built contact counts that beat this network are
+                    # indexed by ordered ligand-class x pocket-class, so that
+                    # distinction is information the network was throwing away.
+                    # "pair" orients every contact as (ligand, pocket) and
+                    # concatenates, which keeps it.
+                    pair_in = (2 * hidden_channels + num_rbf if readout == "pair"
+                               else hidden_channels + num_rbf)
                     self.pair_net = nn.Sequential(
-                        _linear(hidden_channels + num_rbf, hidden_channels),
+                        _linear(pair_in, hidden_channels),
                         nn.SiLU(),
                         _linear(hidden_channels, hidden_channels),
                     )
@@ -252,7 +264,7 @@ class GeometryTower:
                 for block in self.blocks:
                     h = block(h, edge_index, rbf, dist, self.cutoff)
 
-                if self.readout != "interaction" or is_ligand is None:
+                if self.readout == "sum" or is_ligand is None:
                     # Summing an undifferentiated bag of ligand and pocket atoms
                     # is a learned atom count, which a model can minimise loss
                     # with while ignoring the geometry entirely. Kept only for
@@ -270,15 +282,24 @@ class GeometryTower:
                 # -- 28% at a 6 A cutoff, 16% at 14 A, the rest being pocket-pocket
                 # -- so building pair features for every edge and discarding most
                 # of them tripled the cost of an epoch for nothing.
-                cross = lig[src] != lig[dst]
+                if self.readout == "pair":
+                    # radius_graph emits both directions, so keeping only the
+                    # edges whose source is a ligand atom visits each contact
+                    # once, oriented, rather than twice symmetrically.
+                    cross = lig[src] & ~lig[dst]
+                else:
+                    cross = lig[src] != lig[dst]
                 src_c, dst_c = src[cross], dst[cross]
                 if src_c.numel() == 0:  # no contacts within the cutoff
                     inter_sum = h.new_zeros(n_graphs, hidden_channels)
                     inter_mean = inter_sum
                 else:
                     envelope = 0.5 * (torch.cos(math.pi * dist[cross] / self.cutoff) + 1.0)
-                    pair = self.pair_net(
-                        torch.cat([h[src_c] * h[dst_c], rbf[cross]], dim=-1))
+                    if self.readout == "pair":
+                        pair_feat = torch.cat([h[src_c], h[dst_c], rbf[cross]], dim=-1)
+                    else:
+                        pair_feat = torch.cat([h[src_c] * h[dst_c], rbf[cross]], dim=-1)
+                    pair = self.pair_net(pair_feat)
                     pair = pair * envelope.unsqueeze(-1)
                     ebatch = batch[src_c]
                     inter_sum = scatter(pair, ebatch, dim=0,
