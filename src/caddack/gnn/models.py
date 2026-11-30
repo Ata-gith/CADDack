@@ -337,12 +337,24 @@ class FusionAffinityNet:
         geo_readout: str = "interaction",
         bayesian_towers: bool = False,
         global_feat_dim: int = 0,
+        fp_dim: int = 0,
+        fp_hidden: int = 128,
         bayesian_hidden: list[int] | None = None,
         prior_sigma: float = 1.0,
         dropout: float = 0.1,
+        deterministic_head: bool = False,
     ):
         torch, nn, F, _, GINEConv, global_add_pool, _ = _require_torch()
-        from caddack.gnn.bayes import BayesianMLP, elbo_loss  # noqa: F401
+        from caddack.gnn.bayes import (  # noqa: F401
+            BayesianMLP,
+            DeterministicMLP,
+            elbo_loss,
+        )
+
+        if deterministic_head and bayesian_towers:
+            raise ValueError(
+                "deterministic_head=True with bayesian_towers=True leaves the "
+                "towers sampling with no head to decode the draws; pick one")
 
         if bayesian_hidden is None:
             bayesian_hidden = [256, 128]
@@ -371,14 +383,35 @@ class FusionAffinityNet:
                 BayesianLinear.build(out_dim, out_dim, prior_sigma=prior_sigma),
             )
 
-        bayes_head = BayesianMLP.build(
-            # The two towers, plus any per-complex features supplied alongside
-            # them (see global_feat_dim).
-            in_features=hidden_channels * 2 + global_feat_dim,
-            hidden_dims=bayesian_hidden,
-            prior_sigma=prior_sigma,
-            dropout=dropout,
-        )
+        # Tower 3: the ligand fingerprint, kept deliberately outside the
+        # Bayesian machinery. The strongest result in this project is that
+        # fingerprints and contact counts together beat either alone (p=0.006)
+        # on a random forest, yet the network has never been shown a
+        # fingerprint: it gets a ligand graph and three message-passing layers
+        # and is expected to rediscover substructure counts from ~3k molecules,
+        # which it cannot. Feeding the bits straight to the Bayesian head
+        # instead would put a KL term on 1024 extra inputs, so they go through
+        # a plain linear encoder first and arrive as one more pooled tower.
+        fp_encoder = None
+        if fp_dim:
+            fp_encoder = nn.Sequential(
+                nn.Linear(fp_dim, fp_hidden),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(fp_hidden, fp_hidden),
+            )
+
+        # The two towers, plus the fingerprint tower when present, plus any
+        # per-complex features supplied alongside them (global_feat_dim).
+        head_in = (hidden_channels * 2 + (fp_hidden if fp_dim else 0)
+                   + global_feat_dim)
+        if deterministic_head:
+            bayes_head = DeterministicMLP.build(
+                in_features=head_in, hidden_dims=bayesian_hidden, dropout=dropout)
+        else:
+            bayes_head = BayesianMLP.build(
+                in_features=head_in, hidden_dims=bayesian_hidden,
+                prior_sigma=prior_sigma, dropout=dropout)
 
         class _FusionNet(nn.Module):
             def __init__(self):
@@ -394,6 +427,10 @@ class FusionAffinityNet:
 
                 # Tower 2: geometry
                 self.geo_tower = geo_tower
+
+                # Tower 3: fingerprint (None when fp_dim == 0)
+                self.fp_encoder = fp_encoder
+                self.fp_dim = fp_dim
 
                 # Bayesian head
                 self.bayes_head = bayes_head
@@ -415,6 +452,14 @@ class FusionAffinityNet:
                                        getattr(geo_data, "nfeat", None),
                                        getattr(geo_data, "is_ligand", None))
                 h = torch.cat([h_lig, h_geo], dim=-1)
+                if self.fp_encoder is not None:
+                    fp = getattr(geo_data, "fp", None)
+                    if fp is None:
+                        raise ValueError(
+                            f"built with fp_dim={self.fp_dim} but geo_data has "
+                            "no 'fp'")
+                    h = torch.cat(
+                        [h, self.fp_encoder(fp.view(h.shape[0], -1))], dim=-1)
                 if self.global_feat_dim:
                     # Per-complex scalars handed to the head directly rather than
                     # learned: Vina's interaction terms, which a random forest

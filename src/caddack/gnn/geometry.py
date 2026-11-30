@@ -342,13 +342,21 @@ def load_complex_dataset(
 # Element groups used by the first-neighbour featuriser. Anything else is "other".
 _NEIGHBOR_ELEMENTS = (6, 7, 8, 16)          # C, N, O, S
 NEIGHBOR_FEAT_DIM = 9
+NEIGHBOR_FEAT_DIM_EXTENDED = 13
 _COVALENT_CUTOFF = 1.95                      # Å, generous for heavy-atom bonds
+# A carbonyl C=O sits near 1.23 Å and a hydroxyl C-O-H near 1.43 Å; the
+# midpoint separates them with a wide margin on either side.
+_CARBONYL_MAX = 1.33
+_BURIAL_RADII = (4.5, 8.0)                   # Å
+# Rough saturation counts, so both burial features land in roughly [0, 1].
+_BURIAL_SCALE = (30.0, 120.0)
 
 
 def neighbor_features(
     atomic_nums: Sequence[int],
     positions: Sequence[tuple[float, float, float]],
     n_ligand: int,
+    extended: bool = False,
 ) -> list[list[float]]:
     """Describe each atom by its first coordination shell.
 
@@ -374,6 +382,24 @@ def neighbor_features(
     ``[is_ligand, degree, n_C, n_N, n_O, n_S, n_other, min_dist, mean_dist]``.
     Counts are divided by 4 and distances expressed relative to the cutoff, so
     everything lands in roughly [0, 1] without a separate scaler.
+
+    With ``extended=True`` the row grows to ``NEIGHBOR_FEAT_DIM_EXTENDED`` with
+    four more features: ``[donor, acceptor, burial_4.5, burial_8.0]``.
+
+    * **donor** and **acceptor** make explicit what the bimodal bond length
+      above only implies. The record stores heavy atoms only, so hydrogens are
+      not there to count and the call has to be made from element, coordination
+      number and bond length: an oxygen with one neighbour nearer than
+      ``_CARBONYL_MAX`` is a carbonyl and accepts only; further away it is a
+      hydroxyl and does both; a nitrogen with coordination below three has room
+      for a hydrogen and donates. This is a heuristic and will misread charged
+      and tautomeric cases, but it is the distinction binding turns on and the
+      tower currently has to rediscover it from a bond length every time.
+    * **burial** counts neighbours within 4.5 Å and 8 Å. A polar atom pointing
+      into solvent and the same atom buried against the protein behave quite
+      differently — desolvation is most of why — and nothing else in the
+      feature set carries local density at all. It is also the one feature here
+      that reaches past the first coordination shell.
 
     Computed on demand from coordinates, so cached ``GeometryRecord`` objects
     written before this existed stay usable.
@@ -412,12 +438,29 @@ def neighbor_features(
             # cutoff so "isolated" reads as maximally distant rather than zero,
             # which would otherwise look like an impossibly short bond.
             min_d = mean_d = _COVALENT_CUTOFF
-        out.append([
+        row = [
             1.0 if i < n_ligand else 0.0,
             len(nb) / 4.0,
             *[c / 4.0 for c in counts],
             other / 4.0,
             min_d / _COVALENT_CUTOFF,
             mean_d / _COVALENT_CUTOFF,
-        ])
+        ]
+        if extended:
+            zi = int(z[i])
+            if zi == 8:
+                # A lone oxygen with no bonded neighbour is a water: both.
+                carbonyl = len(nb) > 0 and min_d < _CARBONYL_MAX
+                donor, acceptor = (0.0 if carbonyl else 1.0), 1.0
+            elif zi == 7:
+                donor = 1.0 if len(nb) < 3 else 0.0
+                acceptor = 1.0
+            else:
+                donor = acceptor = 0.0
+            burial = [
+                float((dist[i] < r).sum()) / s
+                for r, s in zip(_BURIAL_RADII, _BURIAL_SCALE)
+            ]
+            row += [donor, acceptor, *burial]
+        out.append(row)
     return out

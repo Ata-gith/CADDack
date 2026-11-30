@@ -179,7 +179,8 @@ def _require_fusion_deps():
     return torch, F, Data, DataLoader, mean_absolute_error, r2_score
 
 
-def _build_geo_pyg(ex: ComplexExample, with_neighbors: bool = True):
+def _build_geo_pyg(ex: ComplexExample, with_neighbors: bool = True,
+                   extended_neighbors: bool = False):
     """Build a torch-geometric Data for the geometry tower.
 
     ``with_neighbors`` attaches first-coordination-shell features, which also
@@ -196,8 +197,11 @@ def _build_geo_pyg(ex: ComplexExample, with_neighbors: bool = True):
     if with_neighbors:
         from caddack.gnn.geometry import neighbor_features
 
-        feats = neighbor_features(geo.atomic_nums, geo.positions, geo.n_ligand)
+        feats = neighbor_features(geo.atomic_nums, geo.positions, geo.n_ligand,
+                                  extended=extended_neighbors)
         data.nfeat = torch.tensor(feats, dtype=torch.float)
+    # Needed by pose augmentation, which has to move ligand atoms only.
+    data.n_ligand = torch.tensor([int(geo.n_ligand)], dtype=torch.long)
     # Ligand atoms come first in the record. The interaction readout needs to know
     # which contacts cross the interface, so the mask is passed explicitly rather
     # than inferred from the feature layout.

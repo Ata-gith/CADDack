@@ -144,6 +144,69 @@ class BayesianMLP:
         return _BayesianMLP()
 
 
+class DeterministicMLP:
+    """Factory: the same (mean, log_var) head as :class:`BayesianMLP`, no KL.
+
+    Drop-in replacement so that the variational machinery can be removed
+    without touching the training loop: ``kl()`` returns a zero tensor, which
+    makes :func:`elbo_loss` collapse to the plain heteroscedastic NLL whatever
+    ``kl_weight`` is set to.
+
+    Worth having because the evidence against the variational head is now
+    threefold. Its epistemic uncertainty does not track error (Spearman -0.08,
+    against +0.207 for random-forest tree spread, which is why the shipped
+    uncertainty panel describes the forest). The prior visibly fights the fit:
+    training loss climbs from 0.78 to 1.71 as the KL weight ramps in and is
+    still above its first-epoch value twelve epochs later. And averaging over
+    weight draws shrinks predictions toward the mean, which is what the
+    measured 38% spread compression looks like. So the head is being paid for
+    in accuracy and is returning an uncertainty estimate we do not use.
+
+    Uncertainty does not disappear with it: ``log_var`` still gives the
+    aleatoric part, MC dropout still gives a sampling-based epistemic part, and
+    an ensemble over ``--init-seed`` gives a better one.
+    """
+
+    @staticmethod
+    def build(
+        in_features: int,
+        hidden_dims: list[int],
+        dropout: float = 0.0,
+    ):
+        torch, nn, F = _require_torch()
+
+        dims = [in_features] + list(hidden_dims)
+        layer_modules = [nn.Linear(d_in, d_out)
+                         for d_in, d_out in zip(dims[:-1], dims[1:])]
+        out_mu = nn.Linear(hidden_dims[-1], 1)
+        out_logs = nn.Linear(hidden_dims[-1], 1)
+
+        class _DeterministicMLP(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(layer_modules)
+                self.out_mu = out_mu
+                self.out_logs = out_logs
+                self.dropout_p = dropout
+
+            def forward(self, x) -> tuple:
+                for layer in self.layers:
+                    x = F.relu(layer(x))
+                    if self.dropout_p > 0 and self.training:
+                        x = F.dropout(x, p=self.dropout_p)
+                mu = self.out_mu(x).view(-1)
+                log_var = self.out_logs(x).view(-1).clamp(-10.0, 10.0)
+                return mu, log_var
+
+            def kl(self) -> torch.Tensor:
+                # A tensor, not 0.0: the caller adds this into the loss and
+                # may call .backward() on the result.
+                p = next(self.parameters())
+                return torch.zeros((), dtype=p.dtype, device=p.device)
+
+        return _DeterministicMLP()
+
+
 def elbo_loss(
     mu,
     log_var,

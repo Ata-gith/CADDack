@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pickle
 import time
@@ -36,7 +37,8 @@ CACHE_NAME = "pdbbind_examples.pkl"
 
 
 def build_pairs(examples, y_mean, y_std, with_neighbors: bool = True,
-                vina_lookup=None, vina_stats=None):
+                vina_lookup=None, vina_stats=None, rich_atoms: bool = False,
+                extended_neighbors: bool = False, fp_bits: int = 0):
     """Tensorise complexes, keeping examples and pairs aligned.
 
     The benchmark script drops unparseable rows without recording which, which
@@ -48,12 +50,25 @@ def build_pairs(examples, y_mean, y_std, with_neighbors: bool = True,
 
     from caddack.gnn.datasets import smiles_to_graph_arrays, to_pyg_data
     from caddack.gnn.train import _build_geo_pyg
+    from caddack.qsar.descriptors import mol_to_ecfp_array, parse_smiles
 
     pairs, kept = [], []
     for ex in examples:
         try:
-            lig = to_pyg_data(smiles_to_graph_arrays(ex.ligand_smiles), y=ex.affinity)
-            geo = _build_geo_pyg(ex, with_neighbors=with_neighbors)
+            lig = to_pyg_data(
+                smiles_to_graph_arrays(ex.ligand_smiles, rich=rich_atoms),
+                y=ex.affinity)
+            geo = _build_geo_pyg(ex, with_neighbors=with_neighbors,
+                                 extended_neighbors=extended_neighbors)
+            if fp_bits:
+                mol = parse_smiles(ex.ligand_smiles)
+                if mol is None:
+                    continue
+                bits = np.unpackbits(mol_to_ecfp_array(mol, n_bits=fp_bits))
+                # The fingerprint rides on the geometry graph because the head
+                # reads its per-complex inputs off that batch; it is a property
+                # of the ligand either way.
+                geo.fp = torch.tensor(bits[None, :], dtype=torch.float)
             geo.y = torch.tensor([(float(ex.affinity) - y_mean) / y_std], dtype=torch.float)
             if vina_lookup is not None:
                 raw = vina_lookup.get(ex.pdb_id)
@@ -64,7 +79,8 @@ def build_pairs(examples, y_mean, y_std, with_neighbors: bool = True,
                 # different magnitudes (gauss1 in the hundreds, vina_inter
                 # around -10) and would otherwise swamp the tower outputs.
                 geo.gfeat = torch.tensor(
-                    [(np.asarray(raw) - mean) / sd], dtype=torch.float)
+                    ((np.asarray(raw, dtype=float) - mean) / sd)[None, :],
+                    dtype=torch.float)
         except Exception:
             continue
         pairs.append((lig, geo))
@@ -153,6 +169,80 @@ def pick_showcase(records, n: int) -> list[str]:
     return [c for c in chosen if c in by][:n]
 
 
+def _pocket_residues(data_dir: Path, pdb_id: str):
+    """The residues lining one pocket, as (resname, resseq) pairs.
+
+    Identity by residue *name and number* rather than by element composition:
+    two structures of the same protein share these, and 60-residue pockets do
+    not match by chance. Measured on random pairs, median Jaccard is 0.009 and
+    0.39% exceed 0.5 -- which is why the default threshold can be that low and
+    still be far above noise. An earlier attempt using element composition
+    failed precisely because it could not beat its own random-pair control.
+    """
+    f = data_dir / "v2015" / pdb_id / f"{pdb_id}_pocket.pdb"
+    if not f.exists():
+        return None
+    return {(line[17:20].strip(), line[22:26].strip())
+            for line in f.read_text().splitlines()
+            if line.startswith(("ATOM", "HETATM")) and len(line) >= 27} or None
+
+
+def _filter_pretrain_pool(general_ex, test_ex, data_dir: Path, threshold: float):
+    """General-set complexes that leak nothing about the test set.
+
+    Drops a complex if its ligand shares a Bemis-Murcko scaffold with any test
+    ligand, or if its pocket matches any test pocket above ``threshold``
+    Jaccard. Both filters are needed: the scaffold split controls ligands only,
+    and protein-level overlap is separately worth about 0.03 in r.
+    """
+    from caddack.qsar import canonicalize_smiles
+    from caddack.qsar.split import murcko_scaffold
+
+    def scaf(s):
+        if not s:
+            return None
+        return murcko_scaffold(s) or canonicalize_smiles(s) or s
+
+    test_scaffolds = {s for s in (scaf(e.ligand_smiles) for e in test_ex) if s}
+
+    # Invert the test pockets by residue so each candidate is only compared
+    # against test pockets it could plausibly match. All-pairs would be
+    # 8139 x 740 set intersections.
+    test_pockets, by_residue = {}, {}
+    for e in test_ex:
+        r = _pocket_residues(data_dir, e.pdb_id)
+        if r is None:
+            continue
+        test_pockets[e.pdb_id] = r
+        for key in r:
+            by_residue.setdefault(key, set()).add(e.pdb_id)
+
+    kept, drop_scaffold, drop_protein, no_pocket = [], 0, 0, 0
+    for ex in general_ex:
+        if scaf(ex.ligand_smiles) in test_scaffolds:
+            drop_scaffold += 1
+            continue
+        r = _pocket_residues(data_dir, ex.pdb_id)
+        if r is None:
+            # Cannot prove it is disjoint, so do not use it.
+            no_pocket += 1
+            continue
+        candidates: set = set()
+        for key in r:
+            candidates.update(by_residue.get(key, ()))
+        if any(len(r & test_pockets[c]) / len(r | test_pockets[c]) >= threshold
+               for c in candidates):
+            drop_protein += 1
+            continue
+        kept.append(ex)
+
+    print(f"  pretraining pool: {len(kept)} of {len(general_ex)} general-set "
+          f"complexes (dropped {drop_scaffold} sharing a test scaffold, "
+          f"{drop_protein} sharing a test protein at Jaccard >= {threshold}, "
+          f"{no_pocket} with no pocket file)")
+    return kept
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -221,6 +311,64 @@ def main(argv=None) -> int:
                          "learned atom count and was matched by nine descriptors")
     ap.add_argument("--ad-bits", type=int, default=1024,
                     help="fingerprint length for the applicability-domain signal")
+    ap.add_argument("--fp-bits", type=int, default=0,
+                    help="width of an ECFP4 fingerprint given to the model as a "
+                         "third tower. Off by default. The network has never "
+                         "been shown a fingerprint -- --ad-bits builds one only "
+                         "for the applicability domain -- yet fingerprints plus "
+                         "contacts beating either alone (p=0.006) is the "
+                         "best-supported result in this project.")
+    ap.add_argument("--fp-hidden", type=int, default=128,
+                    help="width of the deterministic encoder the fingerprint "
+                         "passes through before reaching the Bayesian head")
+    ap.add_argument("--rich-atom-features", action="store_true",
+                    help="widen ligand atom features from 7 to 25: one-hot "
+                         "element and hybridization instead of their ordinal "
+                         "values, H-bond donor/acceptor flags, Gasteiger charge "
+                         "and per-atom Crippen logP")
+    ap.add_argument("--extended-neighbors", action="store_true",
+                    help="widen geometry node features from 9 to 13, adding "
+                         "donor/acceptor flags and burial counts at 4.5 and 8 A")
+    ap.add_argument("--deterministic-head", action="store_true",
+                    help="replace the Bayesian head with a plain MLP and drop "
+                         "the KL entirely, leaving heteroscedastic NLL. The "
+                         "variational head's epistemic uncertainty does not "
+                         "track error (rho -0.08 against +0.207 for forest tree "
+                         "spread) and its prior demonstrably fights the fit.")
+    ap.add_argument("--val-frac", type=float, default=0.0,
+                    help="fraction of TRAIN held out by scaffold for checkpoint "
+                         "selection. Off by default to keep comparisons with "
+                         "earlier runs honest. Without it the checkpoint is "
+                         "chosen on TRAINING loss, i.e. effectively the last "
+                         "epoch, and nothing can be tuned without reading test.")
+    ap.add_argument("--pose-jitter", type=float, default=0.0,
+                    help="sigma in A of Gaussian coordinate noise added to each "
+                         "training complex, label unchanged")
+    ap.add_argument("--decoy-margin", type=float, default=0.0,
+                    help="weight of a hinge requiring the crystal pose to score "
+                         "above a rigidly displaced one. Asserts an ordering "
+                         "only, never a pK for a pose nobody measured.")
+    ap.add_argument("--decoy-shift", type=float, default=3.0,
+                    help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--pretrain-general", action="store_true",
+                    help="pretrain on the general set before fine-tuning on "
+                         "refined. The cache holds 8139 general-set complexes "
+                         "beyond the 3699 refined ones. Complexes sharing a test "
+                         "ligand scaffold or a test protein group are dropped "
+                         "first; the test set is untouched, so numbers stay "
+                         "comparable with every other run.")
+    ap.add_argument("--pretrain-epochs", type=int, default=0,
+                    help="epochs on the general set before fine-tuning "
+                         "(defaults to --epochs when --pretrain-general is set)")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="use only the first N refined complexes (and N general "
+                         "ones). For exercising the pipeline quickly; the "
+                         "resulting metrics are meaningless.")
+    ap.add_argument("--protein-jaccard", type=float, default=0.5,
+                    help="pocket-residue Jaccard above which two complexes count "
+                         "as the same protein when filtering the pretraining "
+                         "set. Random pairs have median 0.009 and 0.39% exceed "
+                         "0.5, so this is far above chance.")
     ap.add_argument("--n-structures", type=int, default=28,
                     help="complexes shipped with 3D coordinates")
     args = ap.parse_args(argv)
@@ -230,8 +378,10 @@ def main(argv=None) -> int:
     from torch_geometric.loader import DataLoader
 
     from caddack.gnn.bayes import elbo_loss
-    from caddack.gnn.geometry import NEIGHBOR_FEAT_DIM
+    from caddack.gnn.datasets import ATOM_FEAT_DIM, ATOM_FEAT_DIM_RICH
+    from caddack.gnn.geometry import NEIGHBOR_FEAT_DIM, NEIGHBOR_FEAT_DIM_EXTENDED
     from caddack.gnn.models import FusionAffinityNet
+    from caddack.gnn.pose import displace_ligand, jitter_positions, margin_loss
     from caddack.qsar.applicability import SimilarityAD
     from caddack.qsar.descriptors import mol_to_ecfp_array, parse_smiles
     from caddack.qsar.split import scaffold_split
@@ -241,9 +391,16 @@ def main(argv=None) -> int:
     init_seed = args.seed if args.init_seed is None else args.init_seed
     torch.manual_seed(init_seed)
     with open(args.data_dir / CACHE_NAME, "rb") as fh:
-        examples = pickle.load(fh)
-    examples = [e for e in examples if getattr(e, "is_refined", True)]
+        all_examples = pickle.load(fh)
+    examples = [e for e in all_examples if getattr(e, "is_refined", True)]
+    general_ex = [e for e in all_examples if not getattr(e, "is_refined", True)]
+    if args.limit:
+        examples = examples[: args.limit]
+        general_ex = general_ex[: args.limit]
+        print(f"  --limit {args.limit}: SMOKE TEST, metrics are meaningless")
     print(f"  refined complexes: {len(examples)}")
+    if args.pretrain_general:
+        print(f"  general-set complexes available: {len(general_ex)}")
 
     # Scaffold split on the ligands: test ligands are chemically novel, which is
     # the honest test for a model meant to generalise to new chemistry.
@@ -268,8 +425,34 @@ def main(argv=None) -> int:
         train_ex = [train_ex[i] for i in fit_idx]
         print(f"  calibration slice: {len(calib_ex)} held out of train, "
               f"{len(train_ex)} left to train on")
+    # A second scaffold slice out of TRAIN, for choosing the checkpoint. Without
+    # it the "best" checkpoint is the one with the lowest TRAINING loss, which
+    # after the KL ramp is simply the last epoch -- so there is no way to stop
+    # early, and no way to compare two settings without reading the test set.
+    # Kept small: the calibration experiment showed a 15% slice cost 0.056 in r
+    # purely by removing training complexes, and that cost applies here too.
+    val_ex: list = []
+    if args.val_frac > 0:
+        sub = pd.DataFrame({"smiles": [e.ligand_smiles for e in train_ex]})
+        fit_idx, val_idx = scaffold_split(sub, smiles_col="smiles",
+                                          test_size=args.val_frac,
+                                          seed=args.seed + 7919)
+        val_ex = [train_ex[i] for i in val_idx]
+        train_ex = [train_ex[i] for i in fit_idx]
+        print(f"  validation slice: {len(val_ex)} held out of train, "
+              f"{len(train_ex)} left to train on")
     print(f"  scaffold split: train={len(train_ex)} test={len(test_ex)} "
           f"achieved={report.achieved_test_size:.3f} groups={report.n_scaffold_groups}")
+
+    # Filter the pretraining pool against the test set before anything is
+    # tensorised. Two kinds of overlap matter and both have to go: a general-set
+    # complex whose ligand shares a Bemis-Murcko scaffold with a test ligand,
+    # and one whose pocket is the same protein as a test pocket. Leaving either
+    # in would let the pretraining stage see the answers.
+    pretrain_ex: list = []
+    if args.pretrain_general:
+        pretrain_ex = _filter_pretrain_pool(
+            general_ex, test_ex, args.data_dir, args.protein_jaccard)
 
     # Train-only statistics; standardising removes the offset the zero-mean
     # Bayesian prior otherwise leaves in the predictions.
@@ -289,19 +472,35 @@ def main(argv=None) -> int:
         # split or the model, and this script is routinely resumed.
         cache = args.data_dir / ("structure_features.json" if args.contact_features
                                  else "vina_terms.json")
+        vina_lookup = {}
         if cache.exists():
             vina_lookup = json.loads(cache.read_text())
             print(f"  vina terms: loaded {len(vina_lookup)} from {cache.name}")
-        else:
-            vina_lookup = {}
-            for ex in examples:
+        # Top the cache up rather than trusting it to be complete. The cache
+        # shipped here was built over the refined set only, so every
+        # general-set complex misses -- and build_pairs drops a complex with no
+        # terms *silently*, which turned the whole pretraining stage into a
+        # no-op that still printed a pool size and still trained.
+        needed = [ex for ex in (list(examples) + list(pretrain_ex))
+                  if ex.pdb_id not in vina_lookup]
+        if needed:
+            print(f"  vina terms: computing {len(needed)} missing "
+                  f"(parsing pocket files, a few minutes)", flush=True)
+            for ex in needed:
                 terms = complex_vina_terms(
                     args.data_dir, ex.pdb_id,
                     with_contacts=args.contact_features, smiles=ex.ligand_smiles)
                 if terms is not None:
                     vina_lookup[ex.pdb_id] = terms
             cache.write_text(json.dumps(vina_lookup))
-            print(f"  vina terms: computed and cached {len(vina_lookup)}")
+            print(f"  vina terms: cached {len(vina_lookup)} total")
+        if pretrain_ex:
+            have = sum(1 for ex in pretrain_ex if ex.pdb_id in vina_lookup)
+            if have < 0.5 * len(pretrain_ex):
+                raise SystemExit(
+                    f"only {have} of {len(pretrain_ex)} pretraining complexes "
+                    "have interaction terms; they would be dropped silently "
+                    "and the pretraining stage would do nothing")
         # Train-set statistics only; using the test set here would leak.
         train_rows = np.array([vina_lookup[e.pdb_id] for e in train_ex
                                if e.pdb_id in vina_lookup], dtype=float)
@@ -312,12 +511,30 @@ def main(argv=None) -> int:
         n_vina = train_rows.shape[1]
         print(f"  vina terms: {n_vina} features standardised on train statistics")
 
-    kw = {"with_neighbors": nf, "vina_lookup": vina_lookup, "vina_stats": vina_stats}
+    kw = {"with_neighbors": nf, "vina_lookup": vina_lookup, "vina_stats": vina_stats,
+          "rich_atoms": args.rich_atom_features,
+          "extended_neighbors": args.extended_neighbors,
+          "fp_bits": args.fp_bits}
     train_pairs, _ = build_pairs(train_ex, y_mean, y_std, **kw)
     test_pairs, test_kept = build_pairs(test_ex, y_mean, y_std, **kw)
     calib_pairs, _ = build_pairs(calib_ex, y_mean, y_std, **kw) if calib_ex else ([], [])
+    val_pairs, _ = build_pairs(val_ex, y_mean, y_std, **kw) if val_ex else ([], [])
+    pretrain_pairs: list = []
+    if pretrain_ex:
+        # Standardised with the *refined* train statistics, not the general
+        # set's own: the fine-tuning stage and the test set both live on the
+        # refined scale, so a second scale here would make the pretrained
+        # weights start from the wrong offset.
+        pretrain_pairs, _ = build_pairs(pretrain_ex, y_mean, y_std, **kw)
+        if len(pretrain_pairs) < 0.5 * len(pretrain_ex):
+            raise SystemExit(
+                f"only {len(pretrain_pairs)} of {len(pretrain_ex)} pretraining "
+                "complexes tensorised; refusing to report a pretraining result "
+                "based on a fraction of the pool")
     n_train = len(train_pairs)
-    print(f"  tensorised: train={n_train} test={len(test_pairs)}")
+    print(f"  tensorised: train={n_train} test={len(test_pairs)}"
+          + (f" val={len(val_pairs)}" if val_pairs else "")
+          + (f" pretrain={len(pretrain_pairs)}" if pretrain_pairs else ""))
 
     def collate(batch):
         ligs, geos = zip(*batch)
@@ -326,47 +543,135 @@ def main(argv=None) -> int:
     train_loader = DataLoader(train_pairs, batch_size=args.batch_size, shuffle=True,
                               collate_fn=collate)
     test_loader = DataLoader(test_pairs, batch_size=64, shuffle=False, collate_fn=collate)
+    val_loader = (DataLoader(val_pairs, batch_size=64, shuffle=False,
+                             collate_fn=collate) if val_pairs else None)
 
+    geo_feat_dim = 0
+    if nf:
+        geo_feat_dim = (NEIGHBOR_FEAT_DIM_EXTENDED if args.extended_neighbors
+                        else NEIGHBOR_FEAT_DIM)
+    lig_in = ATOM_FEAT_DIM_RICH if args.rich_atom_features else ATOM_FEAT_DIM
     model = FusionAffinityNet.build(
-        ligand_in_channels=7, ligand_edge_dim=7, hidden_channels=args.hidden,
+        ligand_in_channels=lig_in, ligand_edge_dim=7, hidden_channels=args.hidden,
         num_gine_layers=3, num_geo_interactions=2, num_rbf=24, cutoff=6.0,
-        geo_node_feat_dim=NEIGHBOR_FEAT_DIM if nf else 0,
+        geo_node_feat_dim=geo_feat_dim,
         geo_readout=args.geo_readout,
         bayesian_towers=args.bayesian_towers,
         global_feat_dim=n_vina,
+        fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
+        deterministic_head=args.deterministic_head,
         bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma, dropout=args.dropout)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
-    ckpt, best_path = f"{args.prefix}_ckpt.pt", f"{args.prefix}_best.pt"
-    start_epoch, best_loss = 0, float("inf")
-    if os.path.exists(ckpt):
-        state = torch.load(ckpt, map_location="cpu")
-        model.load_state_dict(state["model"])
-        opt.load_state_dict(state["opt"])
-        start_epoch, best_loss = state["epoch"], state.get("best_loss", float("inf"))
-        print(f"  resumed from epoch {start_epoch}")
+    # Every one of these changes a tensor shape or the objective, so a
+    # checkpoint written under different settings cannot be resumed from. It
+    # would either raise deep inside load_state_dict or, worse, load cleanly
+    # and train something other than what was asked for.
+    arch = {"hidden": args.hidden, "geo_feat_dim": geo_feat_dim,
+            "lig_in": lig_in, "readout": args.geo_readout,
+            "bayesian_towers": args.bayesian_towers, "n_vina": n_vina,
+            "fp_bits": args.fp_bits, "fp_hidden": args.fp_hidden,
+            "deterministic_head": args.deterministic_head}
 
-    for epoch in range(start_epoch, args.epochs):
-        model.train()
-        t0, total = time.perf_counter(), 0.0
-        beta = args.kl_weight * min(1.0, (epoch + 1) / max(args.kl_warmup, 1))
-        for lig_b, geo_b in train_loader:
-            opt.zero_grad()
-            mu, log_var = model(lig_b, geo_b)
-            loss = elbo_loss(mu, log_var, geo_b.y.view(-1), model.kl(),
-                             n_train=n_train, kl_weight=beta)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            opt.step()
-            total += loss.item()
-        avg = total / len(train_loader)
-        print(f"  epoch {epoch+1:3d}/{args.epochs}  loss={avg:.4f}  beta={beta:.3f}"
-              f"  ({time.perf_counter()-t0:.0f}s)", flush=True)
-        if beta >= args.kl_weight and avg < best_loss:
-            best_loss = avg
-            torch.save(model.state_dict(), best_path)
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                    "epoch": epoch + 1, "best_loss": best_loss}, ckpt)
+    def train_epochs(loader, n_epochs, label, n_for_kl, select_on_val):
+        """Run ``n_epochs`` over ``loader``; return the best checkpoint path."""
+        nonlocal_best = {"loss": float("inf")}
+        best_path = f"{args.prefix}_{label}_best.pt"
+        ckpt = f"{args.prefix}_{label}_ckpt.pt"
+        start_epoch = 0
+        if os.path.exists(ckpt):
+            state = torch.load(ckpt, map_location="cpu")
+            if state.get("arch") != arch:
+                print(f"  {label}: checkpoint architecture differs from this "
+                      "run's; starting fresh")
+            else:
+                model.load_state_dict(state["model"])
+                opt.load_state_dict(state["opt"])
+                start_epoch = state["epoch"]
+                nonlocal_best["loss"] = state.get("best_loss", float("inf"))
+                print(f"  {label}: resumed from epoch {start_epoch}")
+
+        for epoch in range(start_epoch, n_epochs):
+            model.train()
+            t0, total = time.perf_counter(), 0.0
+            beta = args.kl_weight * min(1.0, (epoch + 1) / max(args.kl_warmup, 1))
+            for lig_b, geo_b in loader:
+                opt.zero_grad()
+                pos = geo_b.pos
+                base = (jitter_positions(pos, args.pose_jitter)
+                        if args.pose_jitter > 0 else pos)
+                geo_b.pos = base
+                mu, log_var = model(lig_b, geo_b)
+                loss = elbo_loss(mu, log_var, geo_b.y.view(-1), model.kl(),
+                                 n_train=n_for_kl, kl_weight=beta)
+                if args.decoy_margin > 0:
+                    # Same ligand, same pocket, wrong pose. Node features are
+                    # deliberately not recomputed, so the only thing that
+                    # differs is geometry -- which is the whole point.
+                    n_graphs = int(geo_b.batch.max()) + 1
+                    geo_b.pos = displace_ligand(
+                        base, geo_b.is_ligand, geo_b.batch, n_graphs,
+                        shift=args.decoy_shift)
+                    mu_decoy, _ = model(lig_b, geo_b)
+                    loss = loss + args.decoy_margin * margin_loss(
+                        mu, mu_decoy, margin=1.0)
+                geo_b.pos = pos
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                opt.step()
+                total += loss.item()
+            avg = total / max(len(loader), 1)
+
+            # Selection metric. On validation it is plain NLL with no KL: the
+            # KL is a property of the weights, not of held-out fit, and letting
+            # it into the comparison would pick the epoch with the tamest
+            # posterior rather than the one that generalises best.
+            score, shown = avg, f"loss={avg:.4f}"
+            if select_on_val and val_loader is not None:
+                model.eval()
+                with torch.no_grad():
+                    vt, vn = 0.0, 0
+                    for lig_b, geo_b in val_loader:
+                        mu, log_var = model(lig_b, geo_b)
+                        y = geo_b.y.view(-1)
+                        vt += float(((mu - y) ** 2).sum())
+                        vn += y.numel()
+                score = vt / max(vn, 1)
+                shown = f"loss={avg:.4f} val_mse={score:.4f}"
+            print(f"  [{label}] epoch {epoch+1:3d}/{n_epochs}  {shown}"
+                  f"  beta={beta:.3f}  ({time.perf_counter()-t0:.0f}s)", flush=True)
+
+            # Before the ramp finishes the objective is still changing, so
+            # those epochs are not comparable with later ones.
+            ramped = beta >= args.kl_weight or args.deterministic_head
+            if (select_on_val and val_loader is not None) or ramped:
+                if score < nonlocal_best["loss"]:
+                    nonlocal_best["loss"] = score
+                    torch.save(model.state_dict(), best_path)
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                        "epoch": epoch + 1, "best_loss": nonlocal_best["loss"],
+                        "arch": arch}, ckpt)
+        return best_path
+
+    if pretrain_pairs:
+        pre_epochs = args.pretrain_epochs or args.epochs
+        pretrain_loader = DataLoader(pretrain_pairs, batch_size=args.batch_size,
+                                     shuffle=True, collate_fn=collate)
+        print(f"  pretraining on {len(pretrain_pairs)} general-set complexes "
+              f"for {pre_epochs} epochs")
+        pre_best = train_epochs(pretrain_loader, pre_epochs, "pretrain",
+                                n_for_kl=len(pretrain_pairs), select_on_val=False)
+        if os.path.exists(pre_best):
+            model.load_state_dict(torch.load(pre_best, map_location="cpu"))
+        # Fine-tuning starts from the pretrained weights but a fresh optimiser:
+        # Adam's second-moment estimates are scaled to the pretraining
+        # gradients and a 3x smaller dataset changes them.
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        print("  fine-tuning on the refined train split")
+
+    best_path = train_epochs(train_loader, args.epochs, "finetune",
+                             n_for_kl=n_train,
+                             select_on_val=args.val_frac > 0)
 
     if os.path.exists(best_path):
         model.load_state_dict(torch.load(best_path, map_location="cpu"))
@@ -500,6 +805,71 @@ def main(argv=None) -> int:
     print("  uncertainty vs error by quintile:",
           [(r["mean_uncertainty"], r["mean_abs_error"]) for r in reliability])
 
+    # Can the model tell a crystal pose from a wrong one? Nothing above answers
+    # that: r and MAE are computed on crystal poses only, so a model that
+    # ignores coordinates entirely and reads affinity off ligand identity
+    # scores just as well. For scoring a *generated* pose that is the only
+    # question that matters, and 0.5 here means the geometry tower is decorative.
+    # Two decoys, because the obvious one is confounded. Translating the ligand
+    # out of the site removes contacts, and any readout that pools over
+    # contacts falls monotonically as they disappear -- so a model that has
+    # learned nothing about pose still "wins" on a translated decoy, by a tiny
+    # margin, on essentially every complex. The rotation-only decoy keeps the
+    # ligand centred where it was, so the contact count barely changes and the
+    # model has to judge the arrangement. That is the number to read.
+    def _pose_scores(net, mode):
+        correct, gap, n = 0, 0.0, 0
+        net.eval()
+        with torch.no_grad():
+            for lig_b, geo_b in test_loader:
+                native = geo_b.pos
+                mu_native, _ = net(lig_b, geo_b)
+                n_graphs = int(geo_b.batch.max()) + 1
+                if mode == "translate":
+                    moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
+                                            n_graphs, shift=args.decoy_shift,
+                                            max_angle=0.0)
+                else:
+                    moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
+                                            n_graphs, shift=0.0,
+                                            max_angle=math.pi)
+                geo_b.pos = moved
+                mu_decoy, _ = net(lig_b, geo_b)
+                geo_b.pos = native
+                correct += int((mu_native > mu_decoy).sum())
+                gap += float((mu_native - mu_decoy).sum())
+                n += int(mu_native.numel())
+        return correct / max(n, 1), gap / max(n, 1) * y_std
+
+    # An untrained twin of the same architecture, as a control. Necessary
+    # because accuracy on this test saturates for a reason that has nothing to
+    # do with learning: perturbing a ligand weakens its contact pattern, a
+    # readout that pools over contacts falls when it does, and so the native
+    # pose "wins" on nearly every complex even at random initialisation. The
+    # content is therefore in the *margin*, and only in how much of the margin
+    # survives subtracting this baseline.
+    control = FusionAffinityNet.build(
+        ligand_in_channels=lig_in, ligand_edge_dim=7, hidden_channels=args.hidden,
+        num_gine_layers=3, num_geo_interactions=2, num_rbf=24, cutoff=6.0,
+        geo_node_feat_dim=geo_feat_dim, geo_readout=args.geo_readout,
+        bayesian_towers=args.bayesian_towers, global_feat_dim=n_vina,
+        fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
+        deterministic_head=args.deterministic_head,
+        bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma,
+        dropout=args.dropout)
+
+    pose = {}
+    for mode in ("translate", "rotate"):
+        acc, gap = _pose_scores(model, mode)
+        c_acc, c_gap = _pose_scores(control, mode)
+        pose[mode] = {"acc": round(acc, 4), "margin_pk": round(gap, 4),
+                      "untrained_acc": round(c_acc, 4),
+                      "untrained_margin_pk": round(c_gap, 4),
+                      "learned_margin_pk": round(gap - c_gap, 4)}
+        print(f"  pose ({mode}): native preferred {acc:.3f} of complexes "
+              f"(untrained twin {c_acc:.3f}), margin {gap:+.3f} pK "
+              f"(untrained {c_gap:+.3f}, learned {gap - c_gap:+.3f})")
+
     showcase = pick_showcase(records, args.n_structures)
     by_id = {ex.pdb_id: ex for ex in test_kept}
     structures = {pid: structure_payload(by_id[pid]) for pid in showcase if pid in by_id}
@@ -518,7 +888,19 @@ def main(argv=None) -> int:
                          "neighbor_features": nf, "mc_dropout": args.mc_dropout,
                          "seed": args.seed, "init_seed": init_seed,
                          "geo_readout": args.geo_readout,
-                         "vina_features": bool(args.vina_features)}}
+                         "vina_features": bool(args.vina_features),
+                         "fp_bits": args.fp_bits,
+                         "rich_atom_features": args.rich_atom_features,
+                         "extended_neighbors": args.extended_neighbors,
+                         "deterministic_head": args.deterministic_head,
+                         "val_frac": args.val_frac,
+                         "pose_jitter": args.pose_jitter,
+                         "decoy_margin": args.decoy_margin,
+                         "decoy_shift": args.decoy_shift,
+                         "pretrain_general": bool(pretrain_pairs),
+                         "pretrain_size": len(pretrain_pairs),
+                         "n_train": n_train},
+              "pose": {"decoy_shift": args.decoy_shift, **pose}}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")
     print(f"  wrote {args.out} ({args.out.stat().st_size/1e6:.2f} MB, "
