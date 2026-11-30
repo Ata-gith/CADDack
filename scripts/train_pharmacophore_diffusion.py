@@ -184,15 +184,25 @@ def main(argv=None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     ckpt = args.out / "checkpoint.pt"
+    # The checkpoint carries the shape of the model that wrote it. Resuming into
+    # a different architecture raises a wall of size-mismatch errors, and a
+    # restart loop will repeat it forever: a leftover checkpoint from a smaller
+    # smoke-test run did exactly that. Mismatches start fresh and say so.
+    arch = {"hidden": args.hidden, "layers": args.layers,
+            "pocket_layers": args.pocket_layers, "timesteps": args.timesteps}
     start = 0
     if ckpt.exists():
         state = torch.load(ckpt, map_location="cpu", weights_only=False)
-        encoder.load_state_dict(state["encoder"])
-        model.load_state_dict(state["model"])
-        if "opt" in state:
-            opt.load_state_dict(state["opt"])
-        start = int(state["epoch"])
-        print(f"  resumed from epoch {start}")
+        if state.get("arch") != arch:
+            print(f"  checkpoint was written by a different architecture "
+                  f"({state.get('arch')} vs {arch}); starting fresh")
+        else:
+            encoder.load_state_dict(state["encoder"])
+            model.load_state_dict(state["model"])
+            if "opt" in state:
+                opt.load_state_dict(state["opt"])
+            start = int(state["epoch"])
+            print(f"  resumed from epoch {start}")
 
     order = np.array(tr)
     for epoch in range(start, args.epochs):
@@ -216,7 +226,7 @@ def main(argv=None) -> int:
         print(f"  epoch {epoch + 1:3d}/{args.epochs}  loss {total / nb:.4f}  "
               f"({time.perf_counter() - t0:.0f}s)", flush=True)
         torch.save({"encoder": encoder.state_dict(), "model": model.state_dict(),
-                    "opt": opt.state_dict(), "epoch": epoch + 1,
+                    "opt": opt.state_dict(), "epoch": epoch + 1, "arch": arch,
                     "args": {k: str(v) for k, v in vars(args).items()}, "coef": coef},
                    ckpt)
         if (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs:
