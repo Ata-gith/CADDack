@@ -463,6 +463,25 @@ svg .bar.err{fill:var(--bad)} svg .bar.unc{fill:color-mix(in srgb,var(--accent) 
     </div>
     <p class="body" id="h2hVerdict" style="margin-top:16px"></p>
 
+    <div class="panel" id="splitPanel" hidden
+         style="margin-top:22px;padding:18px;border-radius:10px">
+      <h3 class="sub-h" style="margin-top:0">The same model on two held-out sets</h3>
+      <p class="body">A single accuracy number does not say what it is accuracy
+      <em>at</em>. Both columns below are the same architecture, the same seed and the
+      same 2,959 training complexes; only the choice of which 740 are held out
+      differs. One holds out unfamiliar chemistry, the other unfamiliar
+      proteins.</p>
+
+      <div class="h2h">
+        <div class="h2hhead">
+          <span class="h2hname">held out</span><span></span>
+          <span class="h2hval">r</span><span class="h2hval">MAE</span><span class="h2hval">R&sup2;</span>
+        </div>
+        <div id="splitRows"></div>
+      </div>
+      <p class="body" id="splitVerdict" style="margin-top:16px"></p>
+    </div>
+
     <h3 class="sub-h">What the geometry tower reads</h3>
     <p class="body">Binding is a property of <em>pairs</em>: which ligand atom faces which
     pocket atom, and how far apart. The geometry tower is the only part that sees both

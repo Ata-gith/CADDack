@@ -16,7 +16,8 @@
    --------------------------------------------------------------------------- */
 
 let F = null;          // forest bundle
-let N = null;          // network bundle
+let N = null;          // network bundle, scaffold split
+let NP = null;         // network bundle, protein-clustered split (may be absent)
 let byId = {};         // pdb id -> { forest, network }
 let viewer = null;
 // Mid-grey chosen to read against both the light panel (#fff) and the dark one
@@ -229,6 +230,12 @@ window.addEventListener("DOMContentLoaded", async () => {
       fetch("affinity.json").then((r) => r.json()),
       fetch("fusion.json").then((r) => r.json()),
     ]);
+    // The protein-split bundle is a second, optional artefact. The page has to
+    // work without it, so a failed fetch hides that panel rather than killing
+    // the load.
+    NP = await fetch("fusion_protein.json")
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
   } catch (e) {
     $("error").textContent = `Could not load the predictions: ${e}`;
     $("error").hidden = false;
@@ -241,6 +248,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   fillSummary();
   drawParity();
   drawHeadToHead();
+  drawSplitComparison();
   drawForestUncertainty();
   wireUpload();
   $("loading").hidden = true;
@@ -262,6 +270,50 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   select(withStructure[0]);
 });
+
+// --- the same model, two held-out sets ---------------------------------------
+// A scaffold split holds out unfamiliar chemistry; a protein-clustered split
+// holds out unfamiliar targets. Which one is used changes the number and, for
+// at least one architectural choice, its sign: adding a 1024-bit ligand
+// fingerprint cost 0.035 in r on the scaffold split and gained 0.061 on the
+// protein split, because a fingerprint is informative exactly when the test
+// ligand's chemistry is familiar. Reporting one number invites reading it as
+// the other.
+
+function drawSplitComparison() {
+  if (!NP || !NP.complexes || !NP.metrics || !N.metrics) return;
+
+  const rows = [
+    ["new ligand scaffolds", N, "chemistry the model has not seen"],
+    ["new protein pockets", NP, "targets the model has not seen"],
+  ];
+  const best = Math.max(...rows.map(([, b]) => b.metrics.pearson));
+
+  $("splitRows").innerHTML = rows.map(([label, b, sub]) => {
+    const m = b.metrics;
+    return `
+    <div class="h2hrow">
+      <span class="h2hname">${label}<br><small style="opacity:.7">${sub}</small></span>
+      <span class="h2hbar"><i style="width:${((m.pearson / best) * 100).toFixed(0)}%"></i></span>
+      <span class="h2hval">${m.pearson >= 0 ? "+" : ""}${m.pearson.toFixed(3)}</span>
+      <span class="h2hval">${m.mae.toFixed(3)}</span>
+      <span class="h2hval">${m.r2 >= 0 ? "+" : ""}${m.r2.toFixed(3)}</span>
+    </div>`;
+  }).join("");
+
+  const d = N.metrics.pearson - NP.metrics.pearson;
+  const harder = d > 0 ? "proteins" : "scaffolds";
+  $("splitVerdict").innerHTML =
+    `Holding out new ${harder} is the harder test here, by
+     ${Math.abs(d).toFixed(3)} in <i>r</i>. Neither column is the honest one and
+     the other optimistic: they answer different questions, and a feature helps
+     on the axis it covers. A 1024-bit ligand fingerprint added to this model
+     cost 0.035 in <i>r</i> against new scaffolds and gained 0.061 against new
+     proteins &mdash; the same change, opposite signs. Published scorers lose
+     0.10 to 0.20 in <i>r</i> moving to fully leak-controlled splits, and the
+     best reported there is about 0.50.`;
+  $("splitPanel").hidden = false;
+}
 
 // --- the network's uncertainty, which the forest does not produce -------------
 // Kept because it is a result in its own right: the graph model reports an
