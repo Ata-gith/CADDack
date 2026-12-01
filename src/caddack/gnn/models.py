@@ -247,7 +247,13 @@ class GeometryTower:
                     # head's input size is unchanged.
                     self.out_proj = _linear(4 * hidden_channels, hidden_channels)
 
-            def forward(self, z, pos, batch, nfeat=None, is_ligand=None):
+            def encode_nodes(self, z, pos, batch, nfeat=None):
+                """Per-atom states after message passing, plus the graph used.
+
+                Split out of ``forward`` because the physics head consumes the
+                per-atom states directly: its energy is a sum over atom pairs,
+                so pooling them first would throw away the only thing it reads.
+                """
                 h = self.embed(z.clamp(0, num_elements))
                 if self.node_feat_dim:
                     if nfeat is None:
@@ -258,11 +264,15 @@ class GeometryTower:
                     h = h + self.feat_proj(nfeat)
                 edge_index = radius_graph(pos, r=self.cutoff, batch=batch, loop=False)
                 src, dst = edge_index
-                diff = pos[src] - pos[dst]
-                dist = diff.norm(dim=-1)
+                dist = (pos[src] - pos[dst]).norm(dim=-1)
                 rbf = self.rbf(dist)
                 for block in self.blocks:
                     h = block(h, edge_index, rbf, dist, self.cutoff)
+                return h, edge_index, dist, rbf
+
+            def forward(self, z, pos, batch, nfeat=None, is_ligand=None):
+                h, edge_index, dist, rbf = self.encode_nodes(z, pos, batch, nfeat)
+                src, dst = edge_index
 
                 if self.readout == "sum" or is_ligand is None:
                     # Summing an undifferentiated bag of ligand and pocket atoms
@@ -343,6 +353,8 @@ class FusionAffinityNet:
         prior_sigma: float = 1.0,
         dropout: float = 0.1,
         deterministic_head: bool = False,
+        physics_head: bool = False,
+        physics_offset: bool = False,
     ):
         torch, nn, F, _, GINEConv, global_add_pool, _ = _require_torch()
         from caddack.gnn.bayes import (  # noqa: F401
@@ -413,6 +425,25 @@ class FusionAffinityNet:
                 in_features=head_in, hidden_dims=bayesian_hidden,
                 prior_sigma=prior_sigma, dropout=dropout)
 
+        # The physics head replaces the pooled head's MEAN only. The variance
+        # still comes from the pooled head, and that asymmetry is the point:
+        # "how tightly does this complex bind" must be a sum over atom pairs, so
+        # it cannot be answered from ligand identity, while "how sure am I" is a
+        # question about the complex as a whole and the pooled summary is the
+        # right input for it. The pooled head's mu output is simply unused.
+        energy_head = None
+        if physics_head:
+            if geo_readout == "sum":
+                raise ValueError(
+                    "physics_head needs to know which atoms are ligand and which "
+                    "are pocket, and geo_readout='sum' is the arm that throws "
+                    "that away; use 'interaction' or 'pair'")
+            from caddack.gnn.physics import PhysicsEnergyHead
+
+            energy_head = PhysicsEnergyHead.build(
+                hidden_channels=hidden_channels, cutoff=cutoff,
+                use_offset=physics_offset, offset_dim=global_feat_dim)
+
         class _FusionNet(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -434,6 +465,7 @@ class FusionAffinityNet:
 
                 # Bayesian head
                 self.bayes_head = bayes_head
+                self.energy_head = energy_head
                 self.global_feat_dim = global_feat_dim
 
             def _encode_ligand(self, lig_data):
@@ -471,6 +503,18 @@ class FusionAffinityNet:
                             "but geo_data has no 'gfeat'")
                     h = torch.cat([h, gfeat.view(h.shape[0], -1)], dim=-1)
                 mu, log_var = self.bayes_head(h)
+                if self.energy_head is not None:
+                    n_graphs = h.shape[0]
+                    h_nodes, edge_index, _, _ = self.geo_tower.encode_nodes(
+                        geo_data.z, geo_data.pos, geo_data.batch,
+                        getattr(geo_data, "nfeat", None))
+                    mu = self.energy_head(
+                        h_nodes, geo_data.z, geo_data.pos, geo_data.is_ligand,
+                        geo_data.batch, n_graphs,
+                        n_rotor=getattr(geo_data, "n_rotor", None),
+                        offset_feat=(geo_data.gfeat.view(n_graphs, -1)
+                                     if self.global_feat_dim else None),
+                        edge_index=edge_index)
                 return mu, log_var
 
             def kl(self):
@@ -478,6 +522,8 @@ class FusionAffinityNet:
                 # Their KL has to enter the objective, or sampling them is free and
                 # the posterior collapses to whatever fits the training set.
                 total = self.bayes_head.kl()
+                if self.energy_head is not None:
+                    total = total + self.energy_head.kl()
                 for conv in self.lig_convs:
                     total = total + _submodule_kl(conv, torch)
                 return total + _submodule_kl(self.geo_tower, torch)

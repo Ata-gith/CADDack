@@ -1,0 +1,236 @@
+"""A physics-informed energy head, after PIGNet (Moon et al., Chem. Sci. 2022).
+
+Why this exists, in the terms this project measured.
+
+The pooled-vector head predicts affinity from a learned summary of the complex.
+Nothing in the affinity label says which *geometry* is right, so gradient
+descent is free to spend the geometry pathway on encoding ligand and pocket
+identity -- and it does. Measured on a trained checkpoint: the network preferred
+the crystal pose over a 3 A displaced one on 0.668 of test complexes, while four
+untrained twins of the same architecture scored 0.873. Training on crystal poses
+made the model *worse* at recognising them, because the architecture starts with
+a geometric response and the objective erodes it.
+
+A pooled head can do that. A sum over atom pairs cannot. Here the prediction is
+
+    E_total = (E_vdw + E_hbond + E_hydrophobic + E_metal) / T_entropy
+
+where every component is a sum over cross-interface atom pairs of a *fixed*
+functional form whose parameters the network predicts from the two atoms' node
+features. Move an atom and the distance moves, so the energy moves: pose
+sensitivity is structural, not learned, and cannot be trained away.
+
+It also fixes the extrapolation. The pooled head, pushed by a decoy hinge,
+opened gaps of up to 76 pK at 5 A -- unbounded, because nothing constrains a
+pooled vector off the training manifold. A Lennard-Jones term decays to zero
+with distance and diverges only on clash, so the same experiment cannot produce
+a number that is not a binding energy.
+
+What this head deliberately does NOT see: the pooled ligand fingerprint or
+descriptor vector, and the precomputed Vina terms. Those are the routes to the
+answer that do not pass through a coordinate, and handing them to the mean would
+reintroduce exactly the failure this head exists to remove -- measured directly
+when a 1024-bit fingerprint tower dropped pose accuracy from ~0.67 to ~0.42 and
+cost 0.041 in r. They are available to the *variance* head, which is a different
+question, and to an explicit offset behind a flag.
+
+PIGNet's own ablation reports the same trade this project measured for the decoy
+hinge: the physics-informed form barely moves CASF-2016 scoring and ranking
+power but significantly raises docking and screening power. Expect the honest
+outcome here to be "r unchanged, pose discrimination transformed", not a better
+regressor.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # annotations only; torch stays an optional dependency
+    import torch
+
+
+def _require_torch():
+    try:
+        import torch
+        import torch.nn as nn
+    except Exception as exc:  # pragma: no cover - optional dependency path
+        raise ImportError(
+            "PyTorch is required for the physics head. "
+            "Install with `pip install torch`."
+        ) from exc
+    return torch, nn
+
+
+# van der Waals radii in Angstrom, X-Score parameters, as PIGNet uses. Index is
+# the atomic number; anything not listed falls back to _DEFAULT_RADIUS.
+_VDW_RADII = {
+    6: 1.90, 7: 1.80, 8: 1.70, 16: 2.00, 15: 2.10,
+    9: 1.50, 17: 1.80, 35: 2.00, 53: 2.20,
+    # Metals, which bind at much shorter range than their size suggests.
+    12: 1.20, 20: 1.20, 25: 1.20, 26: 1.20, 27: 1.20, 28: 1.20,
+    29: 1.20, 30: 1.20, 34: 1.80,
+}
+_DEFAULT_RADIUS = 1.80
+_MAX_Z = 100
+
+# Polar elements: N, O, F act as hydrogen-bond donors or acceptors. Carbon,
+# sulfur and the heavy halogens are the hydrophobic set. Vina gates its terms
+# the same way, and gating matters: an unconditional hydrogen-bond term is just
+# a second van der Waals term with a different shape.
+_POLAR = (7, 8, 9)
+_HYDROPHOBIC = (6, 16, 17, 35, 53)
+_METALS = (12, 20, 25, 26, 27, 28, 29, 30)
+
+# Vina's piecewise-linear ramps, in Angstrom of *surface* separation
+# (d_ij - d'_ij). A hydrogen bond is full strength when the two surfaces
+# interpenetrate by 0.7 A and gone once they separate; the hydrophobic term
+# holds out to 1.5 A.
+_HBOND_RAMP = 0.7
+_HYDROPHOBIC_ON = 0.5
+_HYDROPHOBIC_OFF = 1.5
+_METAL_RAMP = 1.0
+
+# A 12-6 potential at d slightly below d' is astronomically large, which makes
+# the gradient useless long before it makes the physics wrong. Cap the ratio so
+# a clash is strongly but finitely penalised.
+_MAX_RATIO = 1.25
+# How far the network may move an effective contact distance, in Angstrom.
+# Bounded so a learned correction cannot turn the term into something that is
+# no longer a van der Waals interaction.
+_MAX_RADIUS_CORRECTION = 0.5
+
+
+class PhysicsEnergyHead:
+    """Factory returning a torch.nn.Module when torch is available."""
+
+    @staticmethod
+    def build(hidden_channels: int, cutoff: float = 6.0,
+              use_offset: bool = False, offset_dim: int = 0):
+        torch, nn = _require_torch()
+
+        radii = torch.full((_MAX_Z + 1,), _DEFAULT_RADIUS)
+        for z, r in _VDW_RADII.items():
+            radii[z] = r
+        polar = torch.zeros(_MAX_Z + 1)
+        polar[list(_POLAR)] = 1.0
+        phobic = torch.zeros(_MAX_Z + 1)
+        phobic[list(_HYDROPHOBIC)] = 1.0
+        metal = torch.zeros(_MAX_Z + 1)
+        metal[list(_METALS)] = 1.0
+
+        def _mlp(out: int):
+            return nn.Sequential(
+                nn.Linear(2 * hidden_channels, hidden_channels),
+                nn.SiLU(),
+                nn.Linear(hidden_channels, out),
+            )
+
+        class _PhysicsEnergyHead(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cutoff = cutoff
+                self.register_buffer("radii", radii)
+                self.register_buffer("polar", polar)
+                self.register_buffer("phobic", phobic)
+                self.register_buffer("metal", metal)
+
+                # Per-pair well depths, one per energy component. Softplus keeps
+                # them non-negative, so each term can only ever be attractive at
+                # its own range -- the sign of the physics is not learnable.
+                self.depth = _mlp(4)
+                # Per-pair correction to the sum of van der Waals radii.
+                self.radius_corr = _mlp(1)
+                # Per-component weights, because the predicted energies are not
+                # in pK and the conversion differs per interaction type.
+                self.component_w = nn.Parameter(torch.ones(4))
+                # Entropy divisor: more rotatable bonds cost affinity.
+                self.rotor_w = nn.Parameter(torch.tensor(0.05))
+                self.scale = nn.Parameter(torch.tensor(1.0))
+                self.bias = nn.Parameter(torch.tensor(0.0))
+                self.use_offset = use_offset and offset_dim > 0
+                if self.use_offset:
+                    self.offset = nn.Linear(offset_dim, 1)
+
+            def kl(self):
+                """No variational parameters. A tensor, because callers sum and
+                backward through whatever this returns."""
+                p = self.component_w
+                return torch.zeros((), dtype=p.dtype, device=p.device)
+
+            def pair_energies(self, h, z, pos, is_ligand, batch, n_graphs,
+                              edge_index=None):
+                """Per-component energy sums, shape (n_graphs, 4).
+
+                Exposed separately from ``forward`` so a caller can attribute a
+                prediction to individual contacts, which is the interpretability
+                the physics form buys.
+                """
+                lig = is_ligand > 0.5
+                if edge_index is None:
+                    from caddack.gnn.models import _radius_graph_pure
+                    edge_index = _radius_graph_pure(pos, self.cutoff, batch,
+                                                    loop=False)
+                src, dst = edge_index
+                # Oriented ligand -> pocket, so each contact is visited once and
+                # the concatenated pair feature is not forced to be symmetric.
+                cross = lig[src] & ~lig[dst]
+                if not bool(cross.any()):
+                    return pos.new_zeros((n_graphs, 4))
+                src, dst = src[cross], dst[cross]
+
+                d = (pos[src] - pos[dst]).norm(dim=-1).clamp_min(1e-3)
+                zi = z[src].clamp(0, _MAX_Z)
+                zj = z[dst].clamp(0, _MAX_Z)
+
+                corr = torch.tanh(self.radius_corr(
+                    torch.cat([h[src], h[dst]], dim=-1)).squeeze(-1))
+                d_opt = (self.radii[zi] + self.radii[zj]
+                         + _MAX_RADIUS_CORRECTION * corr)
+                depth = torch.nn.functional.softplus(
+                    self.depth(torch.cat([h[src], h[dst]], dim=-1)))
+
+                # van der Waals: 12-6 Lennard-Jones, ratio-capped.
+                ratio = (d_opt / d).clamp(max=_MAX_RATIO)
+                r6 = ratio ** 6
+                e_vdw = depth[:, 0] * (r6 * r6 - 2.0 * r6)
+
+                surf = d - d_opt
+                # Hydrogen bond: polar on both sides, full strength when the
+                # surfaces interpenetrate by _HBOND_RAMP.
+                gate_hb = self.polar[zi] * self.polar[zj]
+                f_hb = (-surf / _HBOND_RAMP).clamp(0.0, 1.0)
+                e_hb = -depth[:, 1] * gate_hb * f_hb
+
+                # Hydrophobic: carbon or heavy halogen on both sides.
+                gate_ph = self.phobic[zi] * self.phobic[zj]
+                f_ph = ((_HYDROPHOBIC_OFF - surf)
+                        / (_HYDROPHOBIC_OFF - _HYDROPHOBIC_ON)).clamp(0.0, 1.0)
+                e_ph = -depth[:, 2] * gate_ph * f_ph
+
+                # Metal-ligand: a metal facing a polar ligand atom, either way round.
+                gate_me = (self.metal[zi] * self.polar[zj]
+                           + self.polar[zi] * self.metal[zj]).clamp(0.0, 1.0)
+                f_me = (-surf / _METAL_RAMP).clamp(0.0, 1.0)
+                e_me = -depth[:, 3] * gate_me * f_me
+
+                per_pair = torch.stack([e_vdw, e_hb, e_ph, e_me], dim=-1)
+                out = per_pair.new_zeros((n_graphs, 4))
+                out.index_add_(0, batch[src], per_pair)
+                return out
+
+            def forward(self, h, z, pos, is_ligand, batch, n_graphs,
+                        n_rotor=None, offset_feat=None, edge_index=None):
+                comp = self.pair_energies(h, z, pos, is_ligand, batch,
+                                          n_graphs, edge_index)
+                total = (comp * self.component_w).sum(dim=-1, keepdim=True)
+                if n_rotor is not None:
+                    rot = n_rotor.view(-1, 1).to(total.dtype)
+                    total = total / (1.0 + torch.nn.functional.softplus(
+                        self.rotor_w) * rot)
+                mu = self.scale * total + self.bias
+                if self.use_offset:
+                    if offset_feat is None:
+                        raise ValueError(
+                            "built with use_offset=True but no offset_feat given")
+                    mu = mu + self.offset(offset_feat)
+                return mu.view(-1)
+        return _PhysicsEnergyHead()

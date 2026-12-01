@@ -39,7 +39,8 @@ CACHE_NAME = "pdbbind_examples.pkl"
 
 def build_pairs(examples, y_mean, y_std, with_neighbors: bool = True,
                 vina_lookup=None, vina_stats=None, rich_atoms: bool = False,
-                extended_neighbors: bool = False, fp_bits: int = 0):
+                extended_neighbors: bool = False, fp_bits: int = 0,
+                with_rotors: bool = False):
     """Tensorise complexes, keeping examples and pairs aligned.
 
     The benchmark script drops unparseable rows without recording which, which
@@ -70,6 +71,18 @@ def build_pairs(examples, y_mean, y_std, with_neighbors: bool = True,
                 # reads its per-complex inputs off that batch; it is a property
                 # of the ligand either way.
                 geo.fp = torch.tensor(bits[None, :], dtype=torch.float)
+            if with_rotors:
+                # The physics head divides its energy sum by an entropy term, so
+                # that binding more atoms is not automatically binding harder.
+                # Rotatable bonds are the standard proxy, as in Vina's rotor
+                # penalty. Counted here because RDKit is available on this side
+                # of the pipeline and the geometry record carries no bond orders.
+                from rdkit.Chem import Descriptors
+
+                mol = parse_smiles(ex.ligand_smiles)
+                n_rot = (0.0 if mol is None
+                         else float(Descriptors.NumRotatableBonds(mol)))
+                geo.n_rotor = torch.tensor([n_rot], dtype=torch.float)
             geo.y = torch.tensor([(float(ex.affinity) - y_mean) / y_std], dtype=torch.float)
             if vina_lookup is not None:
                 raw = vina_lookup.get(ex.pdb_id)
@@ -372,6 +385,19 @@ def main(argv=None) -> int:
                          "Default: 0.5 with --role pose, 0.0 otherwise.")
     ap.add_argument("--decoy-shift", type=float, default=3.0,
                     help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--physics-head", action="store_true",
+                    help="predict affinity as a sum over protein-ligand atom "
+                         "pairs of Lennard-Jones, hydrogen-bond, hydrophobic and "
+                         "metal terms whose parameters the network emits, after "
+                         "PIGNet, instead of regressing it from a pooled vector. "
+                         "Makes the score respond to coordinates by construction. "
+                         "Expect pose discrimination to improve and r to stay put.")
+    ap.add_argument("--physics-offset", action="store_true",
+                    help="also add a learned linear term in the Vina features to "
+                         "the physics energy. Off by default: those are "
+                         "precomputed for the crystal pose, so they stay constant "
+                         "under displacement and would dilute the pose signal the "
+                         "physics head exists to provide.")
     ap.add_argument("--pose-mc", type=int, default=4,
                     help="weight draws averaged per pose comparison. Each draw "
                          "scores the native and the decoy under the SAME "
@@ -567,7 +593,8 @@ def main(argv=None) -> int:
     kw = {"with_neighbors": nf, "vina_lookup": vina_lookup, "vina_stats": vina_stats,
           "rich_atoms": args.rich_atom_features,
           "extended_neighbors": args.extended_neighbors,
-          "fp_bits": args.fp_bits}
+          "fp_bits": args.fp_bits,
+          "with_rotors": args.physics_head}
     train_pairs, _ = build_pairs(train_ex, y_mean, y_std, **kw)
     test_pairs, test_kept = build_pairs(test_ex, y_mean, y_std, **kw)
     calib_pairs, _ = build_pairs(calib_ex, y_mean, y_std, **kw) if calib_ex else ([], [])
@@ -613,6 +640,7 @@ def main(argv=None) -> int:
         global_feat_dim=n_vina,
         fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
         deterministic_head=args.deterministic_head,
+        physics_head=args.physics_head, physics_offset=args.physics_offset,
         bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma, dropout=args.dropout)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
@@ -624,7 +652,9 @@ def main(argv=None) -> int:
             "lig_in": lig_in, "readout": args.geo_readout,
             "bayesian_towers": args.bayesian_towers, "n_vina": n_vina,
             "fp_bits": args.fp_bits, "fp_hidden": args.fp_hidden,
-            "deterministic_head": args.deterministic_head}
+            "deterministic_head": args.deterministic_head,
+            "physics_head": args.physics_head,
+            "physics_offset": args.physics_offset}
 
     def train_epochs(loader, n_epochs, label, n_for_kl, select_on_val):
         """Run ``n_epochs`` over ``loader``; return the best checkpoint path."""
@@ -956,6 +986,7 @@ def main(argv=None) -> int:
             bayesian_towers=args.bayesian_towers, global_feat_dim=n_vina,
             fp_dim=args.fp_bits, fp_hidden=args.fp_hidden,
             deterministic_head=args.deterministic_head,
+            physics_head=args.physics_head, physics_offset=args.physics_offset,
             bayesian_hidden=[256, 128], prior_sigma=args.prior_sigma,
             dropout=args.dropout))
 
@@ -1046,6 +1077,8 @@ def main(argv=None) -> int:
                          "decoy_shift": args.decoy_shift,
                          "pose_controls": args.pose_controls,
                          "pose_mc": args.pose_mc,
+                         "physics_head": args.physics_head,
+                         "physics_offset": args.physics_offset,
                          "role": args.role,
                          "pretrain_general": bool(pretrain_pairs),
                          "pretrain_size": len(pretrain_pairs),
