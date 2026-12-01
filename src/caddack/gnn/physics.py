@@ -101,6 +101,25 @@ _MAX_RADIUS_CORRECTION = 0.5
 _INV_SOFTPLUS_1 = 0.541324854612918
 
 
+def _inv_softplus(y: float) -> float:
+    """x such that softplus(x) == y, for initialising constrained parameters."""
+    import math as _m
+
+    return _m.log(_m.expm1(y))
+
+
+# An energy summed over every cross-interface contact is extensive: a real
+# complex has a few hundred of them (median ~520 at a 6 A cutoff on PDBbind
+# refined), so a per-pair depth of order 1 gives a total of order 100 while the
+# standardised target is of order 1. Starting 500x out of scale is not something
+# Adam shrugs off -- the first smoke run opened at loss 319 and still had
+# MAE 5.7 pK after three epochs, with the variance head saturated at a constant
+# because the only way to explain an error that large is to widen it. So both
+# the depths and the energy-to-pK scale start small and grow if the data asks.
+_INIT_DEPTH_BIAS = -2.0          # softplus(-2) ~ 0.13 per pair
+_INIT_SCALE = 0.01               # x 520 pairs x 0.13 ~ O(1) in standardised pK
+
+
 class PhysicsEnergyHead:
     """Factory returning a torch.nn.Module when torch is available."""
 
@@ -139,6 +158,8 @@ class PhysicsEnergyHead:
                 # them non-negative, so each term can only ever be attractive at
                 # its own range -- the sign of the physics is not learnable.
                 self.depth = _mlp(4)
+                # Start the wells shallow; see _INIT_DEPTH_BIAS.
+                nn.init.constant_(self.depth[-1].bias, _INIT_DEPTH_BIAS)
                 # Per-pair correction to the sum of van der Waals radii.
                 self.radius_corr = _mlp(1)
                 # Per-component weights, because the predicted energies are not
@@ -159,7 +180,7 @@ class PhysicsEnergyHead:
                 # -1 passes through zero, where the energy terms contribute no
                 # gradient at all. Softplus keeps it positive and the minus sign
                 # is written into forward().
-                self.scale = nn.Parameter(torch.tensor(_INV_SOFTPLUS_1))
+                self.scale = nn.Parameter(torch.tensor(_inv_softplus(_INIT_SCALE)))
                 self.bias = nn.Parameter(torch.tensor(0.0))
                 self.use_offset = use_offset and offset_dim > 0
                 if self.use_offset:

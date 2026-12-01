@@ -239,7 +239,7 @@ def test_fusion_net_with_physics_head_moves_when_the_ligand_moves():
     geo.is_ligand = is_lig
     lb = Batch.from_data_list([lig])
 
-    deltas = {}
+    deltas, natives, nets = {}, {}, {}
     for physics in (False, True):
         torch.manual_seed(1)
         net = FusionAffinityNet.build(
@@ -254,10 +254,19 @@ def test_fusion_net_with_physics_head_moves_when_the_ligand_moves():
         gb_far.pos = far
         mu_far, _ = net(lb, gb_far)
         deltas[physics] = abs(float(mu_native) - float(mu_far))
+        natives[physics] = float(mu_native)
+        nets[physics] = net
 
-    assert deltas[True] > 1.0, "physics head barely moved"
+    # Relative, not absolute: the initial energy-to-pK scale is deliberately
+    # small (see test_initial_scale_matches_a_standardised_target), so what
+    # matters is that the physics head loses its ENTIRE interaction signal when
+    # the ligand leaves while the pooled head barely notices.
     assert deltas[True] > 10 * deltas[False], (
-        f"physics head {deltas[True]:.4f} should dwarf pooled {deltas[False]:.4f}")
+        f"physics head moved {deltas[True]:.4f}, pooled {deltas[False]:.4f}")
+    bias = float(nets[True].energy_head.bias)
+    assert deltas[True] == pytest.approx(abs(natives[True] - bias), abs=1e-5), (
+        "with the ligand 50 A away the physics prediction should fall back to "
+        "the bias, so the whole of it was interaction-derived")
 
 
 def test_physics_head_still_reports_a_variance():
@@ -282,3 +291,26 @@ def test_physics_head_still_reports_a_variance():
     assert mu.shape == log_var.shape == (1,)
     assert torch.isfinite(mu).all() and torch.isfinite(log_var).all()
     assert float(net.kl()) > 0.0, "the variance head is still Bayesian"
+
+
+def test_initial_scale_matches_a_standardised_target():
+    """An energy summed over contacts is extensive, so a per-pair depth of
+    order 1 gives a total of order 100 while the target is of order 1.
+
+    The first smoke run started 500x out of scale: loss 319 at epoch 1, MAE
+    5.7 pK after three epochs, and the variance head pinned at a constant
+    because the only way to explain an error that large is to widen it. Adam
+    does not shrug that off, so the initialisation has to land in the right
+    decade on its own.
+    """
+    torch.manual_seed(0)
+    head = PhysicsEnergyHead.build(hidden_channels=32)
+    n_l, n_p = 20, 60
+    z = torch.randint(6, 9, (n_l + n_p,))
+    pos = torch.randn(n_l + n_p, 3) * 3.0
+    pos[n_l:, 1] += 3.5
+    is_lig = torch.cat([torch.ones(n_l), torch.zeros(n_p)])
+    batch = torch.zeros(n_l + n_p, dtype=torch.long)
+    h = torch.randn(n_l + n_p, 32)
+    mu = float(head(h, z, pos, is_lig, batch, 1))
+    assert abs(mu) < 5.0, f"mu={mu:.1f} at init; a standardised target is O(1)"
