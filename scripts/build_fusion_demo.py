@@ -201,6 +201,140 @@ def _pocket_residues(data_dir: Path, pdb_id: str):
             if line.startswith(("ATOM", "HETATM")) and len(line) >= 27} or None
 
 
+def _union_groups(n: int, pairs):
+    """Single-linkage groups over ``n`` items given connected pairs."""
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]        # path halving
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    return [find(i) for i in range(n)]
+
+
+def _protein_pairs(examples, data_dir: Path, threshold: float):
+    """Indices of example pairs whose pockets are the same protein.
+
+    Candidates come from an inverted residue index rather than all pairs: a
+    pocket can only match another that shares at least one (resname, resseq),
+    so the quadratic sweep is avoided.
+    """
+    sets = [_pocket_residues(data_dir, ex.pdb_id) for ex in examples]
+    by_res: dict = {}
+    for i, s in enumerate(sets):
+        for key in s or ():
+            by_res.setdefault(key, []).append(i)
+    pairs = []
+    for i, s in enumerate(sets):
+        if not s:
+            continue
+        cand: set = set()
+        for key in s:
+            cand.update(by_res.get(key, ()))
+        for j in cand:
+            if j <= i or not sets[j]:
+                continue
+            inter = len(s & sets[j])
+            if inter and inter / len(s | sets[j]) >= threshold:
+                pairs.append((i, j))
+    return pairs, sum(1 for s in sets if not s)
+
+
+def _scaffold_pairs(examples):
+    """Indices of example pairs sharing a Bemis-Murcko scaffold."""
+    from caddack.qsar import canonicalize_smiles
+    from caddack.qsar.split import murcko_scaffold
+
+    by_scaf: dict = {}
+    for i, ex in enumerate(examples):
+        try:
+            key = murcko_scaffold(canonicalize_smiles(ex.ligand_smiles))
+        except Exception:
+            key = None
+        if key:
+            by_scaf.setdefault(key, []).append(i)
+    pairs = []
+    for members in by_scaf.values():
+        first = members[0]
+        for other in members[1:]:
+            pairs.append((first, other))
+    return pairs
+
+
+def grouped_split(examples, data_dir: Path, mode: str, test_size: float,
+                  seed: int, threshold: float):
+    """Split so that whole similarity groups fall on one side.
+
+    Why this exists. A Bemis-Murcko scaffold split controls ligand novelty and
+    nothing else, and in PDBbind protein overlap is the bigger leak by a factor
+    of six: filtering the general set against a test set drops 1,887 complexes
+    for sharing a test pocket against 293 for sharing a test scaffold. So the
+    scaffold split constrains the less important variable, and a model can still
+    meet a test protein it was trained on with a different ligand.
+
+    This matters beyond honesty about one number. Leak-aware benchmarks report
+    that method *rankings* reverse between canonical and no-leak splits -- the
+    same prior that helps in-distribution can hurt out of it -- so a conclusion
+    drawn on the easy split is not transferable to the hard one. Every arm
+    measured in this project so far used ``scaffold``.
+
+    ``protein`` groups pockets at ``threshold`` Jaccard over lining residues;
+    ``both`` additionally merges groups that share a ligand scaffold, which is
+    the strictest of the three and the closest to a leak-proof benchmark.
+    """
+    import random
+
+    n = len(examples)
+    pairs: list = []
+    missing = 0
+    if mode in ("protein", "both"):
+        p, missing = _protein_pairs(examples, data_dir, threshold)
+        pairs += p
+    if mode == "both":
+        pairs += _scaffold_pairs(examples)
+    groups = _union_groups(n, pairs)
+
+    by_group: dict = {}
+    for i, g in enumerate(groups):
+        by_group.setdefault(g, []).append(i)
+    keys = sorted(by_group)
+    random.Random(seed).shuffle(keys)
+
+    # Whole groups only: trimming a group to hit the target is precisely the
+    # leak this split exists to prevent. Two passes, so the achieved size lands
+    # near the target without ever splitting a group. The first takes shuffled
+    # groups that still fit; the second tops up with the smallest of what is
+    # left. Every group is smaller than the target on the full set (largest 127
+    # against a target of 740), so nothing is systematically excluded.
+    target = int(round(test_size * n))
+    test: list = []
+    taken: set = set()
+    for k in keys:
+        if len(test) + len(by_group[k]) <= target:
+            test.extend(by_group[k])
+            taken.add(k)
+    if len(test) < 0.9 * target:
+        for k in sorted((k for k in keys if k not in taken),
+                        key=lambda k: len(by_group[k])):
+            if len(test) >= target:
+                break
+            test.extend(by_group[k])
+            taken.add(k)
+    train = [i for k in keys if k not in taken for i in by_group[k]]
+    largest = max(len(v) for v in by_group.values())
+    print(f"  {mode} split: {len(by_group)} groups over {n} complexes "
+          f"(largest {largest}, {missing} without a pocket file); "
+          f"train={len(train)} test={len(test)} "
+          f"achieved={len(test) / max(n, 1):.3f}")
+    return sorted(train), sorted(test)
+
+
 def _filter_pretrain_pool(general_ex, test_ex, data_dir: Path, threshold: float):
     """General-set complexes that leak nothing about the test set.
 
@@ -385,6 +519,15 @@ def main(argv=None) -> int:
                          "Default: 0.5 with --role pose, 0.0 otherwise.")
     ap.add_argument("--decoy-shift", type=float, default=3.0,
                     help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--split-mode", choices=("scaffold", "protein", "both"),
+                    default="scaffold",
+                    help="what the held-out set is novel in. 'scaffold': new "
+                         "ligand chemistry, the default and what every arm in "
+                         "this project has used. 'protein': new pockets, "
+                         "clustered at --protein-jaccard. 'both': neither "
+                         "shared, the strictest. Protein overlap in PDBbind is "
+                         "6x the ligand overlap, so 'scaffold' constrains the "
+                         "smaller leak and its numbers are the optimistic ones.")
     ap.add_argument("--physics-head", action="store_true",
                     help="predict affinity as a sum over protein-ligand atom "
                          "pairs of Lennard-Jones, hydrogen-bond, hydrophobic and "
@@ -481,12 +624,21 @@ def main(argv=None) -> int:
     if args.pretrain_general:
         print(f"  general-set complexes available: {len(general_ex)}")
 
-    # Scaffold split on the ligands: test ligands are chemically novel, which is
-    # the honest test for a model meant to generalise to new chemistry.
+    # How the held-out set is chosen, which decides what every number below
+    # means. "scaffold" makes test ligands chemically novel and says nothing
+    # about their proteins; "protein" makes test pockets novel and says nothing
+    # about their ligands; "both" is the strict one. See grouped_split.
     frame = pd.DataFrame({"smiles": [e.ligand_smiles for e in examples]})
-    tr_idx, te_idx, report = scaffold_split(frame, smiles_col="smiles",
-                                            test_size=args.test_size,
-                                            seed=args.seed, return_report=True)
+    report = None
+    if args.split_mode == "scaffold":
+        tr_idx, te_idx, report = scaffold_split(frame, smiles_col="smiles",
+                                                test_size=args.test_size,
+                                                seed=args.seed,
+                                                return_report=True)
+    else:
+        tr_idx, te_idx = grouped_split(examples, args.data_dir,
+                                       args.split_mode, args.test_size,
+                                       args.seed, args.protein_jaccard)
     train_ex = [examples[i] for i in tr_idx]
     test_ex = [examples[i] for i in te_idx]
 
@@ -520,8 +672,10 @@ def main(argv=None) -> int:
         train_ex = [train_ex[i] for i in fit_idx]
         print(f"  validation slice: {len(val_ex)} held out of train, "
               f"{len(train_ex)} left to train on")
-    print(f"  scaffold split: train={len(train_ex)} test={len(test_ex)} "
-          f"achieved={report.achieved_test_size:.3f} groups={report.n_scaffold_groups}")
+    if report is not None:
+        print(f"  scaffold split: train={len(train_ex)} test={len(test_ex)} "
+              f"achieved={report.achieved_test_size:.3f} "
+              f"groups={report.n_scaffold_groups}")
 
     # Filter the pretraining pool against the test set before anything is
     # tensorised. Two kinds of overlap matter and both have to go: a general-set
@@ -1052,7 +1206,15 @@ def main(argv=None) -> int:
     by_id = {ex.pdb_id: ex for ex in test_kept}
     structures = {pid: structure_payload(by_id[pid]) for pid in showcase if pid in by_id}
 
-    bundle = {"metrics": metrics, "split": report.as_dict(), "complexes": records,
+    # The scaffold report only exists for the scaffold split; the grouped
+    # splits describe themselves by mode and sizes instead.
+    split_payload = (report.as_dict() if report is not None
+                     else {"mode": args.split_mode,
+                           "protein_jaccard": args.protein_jaccard,
+                           "n_train": len(train_ex), "n_test": len(test_ex),
+                           "achieved_test_size": round(
+                               len(test_ex) / max(len(examples), 1), 4)})
+    bundle = {"metrics": metrics, "split": split_payload, "complexes": records,
               "calibration": calibration,
               "ad": {"threshold": ad_threshold, "percentile": float(ad.percentile),
                      "n_train": len(train_fps), "n_bits": args.ad_bits,
@@ -1077,6 +1239,7 @@ def main(argv=None) -> int:
                          "decoy_shift": args.decoy_shift,
                          "pose_controls": args.pose_controls,
                          "pose_mc": args.pose_mc,
+                         "split_mode": args.split_mode,
                          "physics_head": args.physics_head,
                          "physics_offset": args.physics_offset,
                          "role": args.role,
