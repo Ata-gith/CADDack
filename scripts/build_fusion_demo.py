@@ -249,8 +249,28 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, required=True,
                     help="directory holding the cached pdbbind_examples.pkl")
-    ap.add_argument("--out", type=Path, default=REPO_ROOT / "docs" / "fusion.json")
-    ap.add_argument("--prefix", default="fusion_demo")
+    # Two checkpoints out of one codebase, because the two pages ask the model
+    # different questions and the settings that answer one cost the other.
+    #
+    #   affinity  predicts a pK for a crystal structure. The parity plot, the
+    #             reliability curve and the applicability domain all read this.
+    #   pose      ranks poses of one complex against each other, which is what
+    #             a pocket-to-ligand generator needs and what a random forest on
+    #             fixed descriptors structurally cannot do at all. The decoy
+    #             hinge buys that and costs roughly 0.02 in r, so it is the
+    #             right trade for this page and the wrong one for the other.
+    #
+    # The role only sets defaults; an explicit flag still wins.
+    ap.add_argument("--role", choices=("affinity", "pose"), default="affinity",
+                    help="which page's checkpoint to build. 'affinity' predicts "
+                         "pK for crystal structures; 'pose' adds the decoy hinge "
+                         "so the score responds to coordinates, for ranking "
+                         "generated poses.")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="default: docs/fusion.json, or docs/fusion_pose.json "
+                         "with --role pose")
+    ap.add_argument("--prefix", default=None,
+                    help="default: fusion_demo, or fusion_pose with --role pose")
     ap.add_argument("--epochs", type=int, default=25)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--hidden", type=int, default=128)
@@ -345,12 +365,18 @@ def main(argv=None) -> int:
     ap.add_argument("--pose-jitter", type=float, default=0.0,
                     help="sigma in A of Gaussian coordinate noise added to each "
                          "training complex, label unchanged")
-    ap.add_argument("--decoy-margin", type=float, default=0.0,
+    ap.add_argument("--decoy-margin", type=float, default=None,
                     help="weight of a hinge requiring the crystal pose to score "
                          "above a rigidly displaced one. Asserts an ordering "
-                         "only, never a pK for a pose nobody measured.")
+                         "only, never a pK for a pose nobody measured. "
+                         "Default: 0.5 with --role pose, 0.0 otherwise.")
     ap.add_argument("--decoy-shift", type=float, default=3.0,
                     help="how far, in A, the decoy ligand is translated")
+    ap.add_argument("--pose-mc", type=int, default=4,
+                    help="weight draws averaged per pose comparison. Each draw "
+                         "scores the native and the decoy under the SAME "
+                         "weights, so the posterior width cancels out of the "
+                         "comparison instead of being added to it.")
     ap.add_argument("--pose-sweep", action="store_true",
                     help="also score decoys over a range of displacements. "
                          "Distinguishes a pose scorer, which penalises smoothly "
@@ -378,11 +404,27 @@ def main(argv=None) -> int:
     ap.add_argument("--protein-jaccard", type=float, default=0.5,
                     help="pocket-residue Jaccard above which two complexes count "
                          "as the same protein when filtering the pretraining "
-                         "set. Random pairs have median 0.009 and 0.39% exceed "
+                         "set. Random pairs have median 0.009 and 0.39%% exceed "
                          "0.5, so this is far above chance.")
     ap.add_argument("--n-structures", type=int, default=28,
                     help="complexes shipped with 3D coordinates")
     args = ap.parse_args(argv)
+
+    # Resolve the role's defaults. Only values left unset are filled in, so an
+    # explicit flag always wins over the role.
+    _pose_role = args.role == "pose"
+    if args.decoy_margin is None:
+        args.decoy_margin = 0.5 if _pose_role else 0.0
+    if args.out is None:
+        args.out = REPO_ROOT / "docs" / (
+            "fusion_pose.json" if _pose_role else "fusion.json")
+    if args.prefix is None:
+        args.prefix = "fusion_pose" if _pose_role else "fusion_demo"
+    if _pose_role:
+        # The sweep is the only evidence that separates a pose scorer from a
+        # detector of tampered coordinates, so this role always reports it.
+        args.pose_sweep = True
+    print(f"  role: {args.role} (decoy margin {args.decoy_margin}) -> {args.out}")
 
     import torch
     from torch_geometric.data import Batch
@@ -828,6 +870,25 @@ def main(argv=None) -> int:
     # margin, on essentially every complex. The rotation-only decoy keeps the
     # ligand centred where it was, so the contact count barely changes and the
     # model has to judge the arrangement. That is the number to read.
+    # The Bayesian head samples its weights on EVERY forward pass, eval
+    # included -- that is what Bayes-by-Backprop inference is, and the main
+    # metrics average `--mc-samples` draws. A pose comparison must therefore
+    # draw the weights ONCE and score both poses under them. Scoring native and
+    # decoy in two separate passes compares f_t1(native) against f_t2(decoy)
+    # with t1 != t2, so the posterior width lands directly in the comparison.
+    #
+    # That error made the untrained control unfair as well as noisy. rho
+    # initialises at -5, so sigma ~ 0.0067 and an untrained twin is effectively
+    # deterministic, while a trained model's posterior has widened to about
+    # 0.33 pK. The control was being measured almost noise-free and the trained
+    # model through ~0.47 pK of weight noise, which is how a trained baseline
+    # came out "worse than its own untrained architecture" and how a 0.25 A
+    # displacement scored below chance.
+    #
+    # Reseeding the global RNG to the same value before each of the two passes
+    # pairs the draws exactly. Dropout does not interfere: it is gated on
+    # self.training and the net is in eval mode, so the Bayesian layers are the
+    # only consumers of randomness here.
     def _pose_scores(net, shift, max_angle):
         correct, gap, n = 0, 0.0, 0
         net.eval()
@@ -846,14 +907,24 @@ def main(argv=None) -> int:
                     # while the whole sequence repeats for the next network.
                     gen = torch.Generator(device=native.device)
                     gen.manual_seed(20_260_101)
-                mu_native, _ = net(lig_b, geo_b)
                 n_graphs = int(geo_b.batch.max()) + 1
                 moved = displace_ligand(native, geo_b.is_ligand, geo_b.batch,
                                         n_graphs, shift=shift,
                                         max_angle=max_angle, generator=gen)
-                geo_b.pos = moved
-                mu_decoy, _ = net(lig_b, geo_b)
+                nat_sum = dec_sum = None
+                for k in range(args.pose_mc):
+                    seed = 50_000 + k
+                    geo_b.pos = native
+                    torch.manual_seed(seed)
+                    mu_n, _ = net(lig_b, geo_b)
+                    geo_b.pos = moved
+                    torch.manual_seed(seed)       # the same weight draw
+                    mu_d, _ = net(lig_b, geo_b)
+                    nat_sum = mu_n if nat_sum is None else nat_sum + mu_n
+                    dec_sum = mu_d if dec_sum is None else dec_sum + mu_d
                 geo_b.pos = native
+                mu_native = nat_sum / args.pose_mc
+                mu_decoy = dec_sum / args.pose_mc
                 correct += int((mu_native > mu_decoy).sum())
                 gap += float((mu_native - mu_decoy).sum())
                 n += int(mu_native.numel())
@@ -974,6 +1045,8 @@ def main(argv=None) -> int:
                          "decoy_margin": args.decoy_margin,
                          "decoy_shift": args.decoy_shift,
                          "pose_controls": args.pose_controls,
+                         "pose_mc": args.pose_mc,
+                         "role": args.role,
                          "pretrain_general": bool(pretrain_pairs),
                          "pretrain_size": len(pretrain_pairs),
                          "n_train": n_train},
