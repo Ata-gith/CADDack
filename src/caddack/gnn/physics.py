@@ -97,6 +97,8 @@ _MAX_RATIO = 1.25
 # Bounded so a learned correction cannot turn the term into something that is
 # no longer a van der Waals interaction.
 _MAX_RADIUS_CORRECTION = 0.5
+# softplus(x) == 1.0, so a softplus-constrained parameter can start at unity.
+_INV_SOFTPLUS_1 = 0.541324854612918
 
 
 class PhysicsEnergyHead:
@@ -140,11 +142,24 @@ class PhysicsEnergyHead:
                 # Per-pair correction to the sum of van der Waals radii.
                 self.radius_corr = _mlp(1)
                 # Per-component weights, because the predicted energies are not
-                # in pK and the conversion differs per interaction type.
-                self.component_w = nn.Parameter(torch.ones(4))
+                # in pK and the conversion differs per interaction type. Held
+                # positive so a term cannot be re-signed: the energies already
+                # carry their own sign and the weights only set a magnitude.
+                self.component_w = nn.Parameter(torch.full((4,), _INV_SOFTPLUS_1))
                 # Entropy divisor: more rotatable bonds cost affinity.
                 self.rotor_w = nn.Parameter(torch.tensor(0.05))
-                self.scale = nn.Parameter(torch.tensor(1.0))
+                # Energy -> pK conversion, and it is NEGATIVE by construction.
+                # A favourable interaction is a negative energy, while a strong
+                # binder is a HIGH pK, so the two scales run opposite ways. With
+                # a positive scale the head starts with the physics exactly
+                # backwards: measured on a smoke run, it preferred the displaced
+                # pose at every distance (accuracy 0.04, margin -9.5 pK at 3 A)
+                # with a textbook-correct monotone response underneath. Learning
+                # the flip is also a bad path, because the only route from +1 to
+                # -1 passes through zero, where the energy terms contribute no
+                # gradient at all. Softplus keeps it positive and the minus sign
+                # is written into forward().
+                self.scale = nn.Parameter(torch.tensor(_INV_SOFTPLUS_1))
                 self.bias = nn.Parameter(torch.tensor(0.0))
                 self.use_offset = use_offset and offset_dim > 0
                 if self.use_offset:
@@ -163,6 +178,10 @@ class PhysicsEnergyHead:
                 Exposed separately from ``forward`` so a caller can attribute a
                 prediction to individual contacts, which is the interpretability
                 the physics form buys.
+
+                These are ENERGIES: negative is favourable. ``forward`` converts
+                them to standardised pK, where positive is favourable, and that
+                sign flip lives there and nowhere else.
                 """
                 lig = is_ligand > 0.5
                 if edge_index is None:
@@ -221,12 +240,14 @@ class PhysicsEnergyHead:
                         n_rotor=None, offset_feat=None, edge_index=None):
                 comp = self.pair_energies(h, z, pos, is_ligand, batch,
                                           n_graphs, edge_index)
-                total = (comp * self.component_w).sum(dim=-1, keepdim=True)
+                weights = torch.nn.functional.softplus(self.component_w)
+                total = (comp * weights).sum(dim=-1, keepdim=True)
                 if n_rotor is not None:
                     rot = n_rotor.view(-1, 1).to(total.dtype)
                     total = total / (1.0 + torch.nn.functional.softplus(
                         self.rotor_w) * rot)
-                mu = self.scale * total + self.bias
+                # Minus: a favourable (negative) energy must become a high pK.
+                mu = -torch.nn.functional.softplus(self.scale) * total + self.bias
                 if self.use_offset:
                     if offset_feat is None:
                         raise ValueError(

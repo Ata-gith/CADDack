@@ -49,13 +49,34 @@ def test_energy_decays_to_the_bias_when_the_ligand_leaves_the_pocket():
         float(head.bias), abs=1e-5)
 
 
-def test_contact_is_favourable_relative_to_no_contact():
+def test_contact_scores_higher_than_no_contact():
+    """The sign convention, which is the one thing here that was wrong.
+
+    A favourable interaction is a NEGATIVE energy; a strong binder is a HIGH pK.
+    The head converts between the two, and getting that backwards produced a
+    model that preferred the displaced pose at every distance (accuracy 0.04,
+    margin -9.5 pK at 3 A) with a perfectly monotone response underneath -- the
+    failure looks like a broken model rather than a flipped sign.
+    """
     head = _head()
     h, z, pos, is_lig, batch, n_lig = _complex()
     far = pos.clone()
     far[:n_lig, 1] -= 50.0
-    assert float(head(h, z, pos, is_lig, batch, 1)) < float(
+    assert float(head(h, z, pos, is_lig, batch, 1)) > float(
         head(h, z, far, is_lig, batch, 1))
+
+
+def test_the_energy_to_pk_scale_is_negative_by_construction():
+    """Not merely initialised correctly -- unable to be positive. Learning the
+    flip would mean dragging the scale through zero, where the energy terms
+    contribute no gradient at all."""
+    head = _head()
+    for p in (head.scale, *[head.scale]):
+        assert float(torch.nn.functional.softplus(p)) > 0.0
+    h, z, pos, is_lig, batch, _ = _complex()
+    comp = head.pair_energies(h, z, pos, is_lig, batch, 1)
+    assert float(comp.sum()) < 0.0, "toy contact should be net favourable"
+    assert float(head(h, z, pos, is_lig, batch, 1)) > float(head.bias)
 
 
 def test_a_clash_is_penalised_and_stays_finite():
@@ -66,7 +87,7 @@ def test_a_clash_is_penalised_and_stays_finite():
     clash = pos.clone()
     clash[:n_lig, 1] += 3.4          # straight through the pocket atoms
     e_clash = float(head(h, z, clash, is_lig, batch, 1))
-    assert e_clash > float(head(h, z, pos, is_lig, batch, 1))
+    assert e_clash < float(head(h, z, pos, is_lig, batch, 1))
     assert math.isfinite(e_clash)
     assert abs(e_clash) < 1e4
 
@@ -81,9 +102,10 @@ def test_the_penalty_grows_monotonically_with_displacement():
     for d in (0.0, 0.25, 0.5, 1.0, 2.0, 3.0):
         moved = pos.clone()
         moved[:n_lig, 1] -= d
-        delta = float(head(h, z, moved, is_lig, batch, 1)) - native
-        assert delta >= last - 1e-6, f"not monotone at {d} A"
-        last = delta
+        # Penalty, in pK: how much score the displacement costs.
+        penalty = native - float(head(h, z, moved, is_lig, batch, 1))
+        assert penalty >= last - 1e-6, f"not monotone at {d} A"
+        last = penalty
     assert last > 0.0
 
 
@@ -101,6 +123,13 @@ def test_kl_is_a_zero_tensor_not_a_float():
     kl = head.kl()
     assert isinstance(kl, torch.Tensor)
     assert float(kl) == 0.0
+
+
+def test_component_weights_cannot_re_sign_a_term():
+    """The energies carry their own sign; the weights only set magnitudes."""
+    head = _head()
+    w = torch.nn.functional.softplus(head.component_w)
+    assert bool((w > 0).all())
 
 
 def test_depths_are_non_negative_so_the_sign_of_the_physics_is_fixed():
@@ -151,14 +180,14 @@ def test_hydrophobic_term_is_gated_to_apolar_pairs():
     assert float(comp[0, 2]) < 0.0
 
 
-def test_rotor_penalty_divides_the_energy():
+def test_rotor_penalty_reduces_the_predicted_affinity():
     head = _head()
     h, z, pos, is_lig, batch, _ = _complex()
     plain = float(head(h, z, pos, is_lig, batch, 1))
     penalised = float(head(h, z, pos, is_lig, batch, 1,
                            n_rotor=torch.tensor([8.0])))
-    # The energy is negative here, so dividing by >1 moves it toward zero.
-    assert plain < penalised < 0.0
+    # A floppy ligand pays entropy, so the same contacts are worth less.
+    assert plain > penalised > float(head.bias)
 
 
 def test_batching_matches_scoring_each_complex_alone():
