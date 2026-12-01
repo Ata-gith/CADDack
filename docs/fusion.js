@@ -122,8 +122,12 @@ function drawHeadToHead() {
 
   $("h2hCount").textContent = shared.length.toLocaleString();
   $("h2hVerdict").innerHTML =
-    `The forest is ahead by ${(f.r - n.r).toFixed(3)} in <i>r</i> and
-     ${(n.mae - f.mae).toFixed(3)} pK in mean error.`;
+    `On these complexes the forest is ahead by ${(f.r - n.r).toFixed(3)} in <i>r</i>
+     and ${(n.mae - f.mae).toFixed(3)} pK in mean error. Both sit in the range
+     published structure-based scorers reach on splits of comparable difficulty;
+     the best reported Pearson <i>r</i> on strictly leak-controlled splits is
+     about 0.50. The forest reads fixed numbers, so it cannot rank two poses of
+     one complex; the network reads coordinates and can.`;
 }
 
 // --- selected complex --------------------------------------------------------
@@ -339,7 +343,7 @@ function drawForestUncertainty() {
      <br><br>
      The ${outside.length} complexes with no close training analogue are wrong by
      ${mae(outside).toFixed(2)} pK on average against ${mae(inside).toFixed(2)} pK for
-     the other ${inside.length}. Worth knowing, and the weaker of the two warnings.`;
+     the other ${inside.length}. The weaker of the two warnings.`;
 }
 
 // --- scoring an uploaded pose ------------------------------------------------

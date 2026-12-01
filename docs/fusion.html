@@ -373,8 +373,11 @@ svg .bar.err{fill:var(--bad)} svg .bar.unc{fill:color-mix(in srgb,var(--accent) 
 
   <section class="panel">
     <h2>Network prediction</h2>
-    <p class="body">A neural network was trained on the same complexes and the same split.
-    It is kept here because it fails in an instructive way, marked in red below.</p>
+    <p class="body">A neural network trained on the same complexes and the same split.
+    It reads the structure directly: the ligand as a bonded graph, and every
+    ligand&ndash;pocket atom pair closer than 6&nbsp;&#197;. The forest reads the same
+    complex as 1,137 precomputed numbers. The two therefore answer different
+    questions, and the panels below give each one's numbers side by side.</p>
 
     <div class="schematic">
       <svg viewBox="0 0 760 476" role="img"
@@ -460,25 +463,31 @@ svg .bar.err{fill:var(--bad)} svg .bar.unc{fill:color-mix(in srgb,var(--accent) 
     </div>
     <p class="body" id="h2hVerdict" style="margin-top:16px"></p>
 
-    <h3 class="sub-h">Why it fails</h3>
+    <h3 class="sub-h">What the geometry tower reads</h3>
     <p class="body">Binding is a property of <em>pairs</em>: which ligand atom faces which
     pocket atom, and how far apart. The geometry tower is the only part that sees both
-    molecules, and it does learn a vector for each atom describing that atom's
-    surroundings. Then it adds the vectors up.</p>
+    molecules. It learns a vector per atom describing that atom's surroundings, then pools
+    over the atom pairs that <em>cross</em> the interface rather than over the atoms
+    themselves.</p>
 
-    <p class="body">Addition forgets who was next to whom. After the sum, a carbon sitting
-    3&nbsp;&#197; from a backbone oxygen and a carbon sitting 7&nbsp;&#197; from nothing are
-    both just carbons in the total. What survives is close to a count of atoms by type,
-    which is why a model given nothing but counts matches this one.</p>
+    <p class="body">That choice matters, because pooling over atoms does not survive the
+    sum: a carbon 3&nbsp;&#197; from a backbone oxygen and a carbon 7&nbsp;&#197; from
+    nothing both become just carbons in the total, and what is left is close to an atom
+    count. Pooling over contacts keeps the pairing, and it is the one change in this
+    project that clearly raised accuracy &mdash; <i>r</i> 0.602 to 0.644 across three
+    seeds. Zeroing the two towers at inference, leaving the head only its six Vina
+    numbers, drops <i>r</i> from 0.650 to 0.511, so the towers carry signal the scalars
+    do not.</p>
 
     <dl class="defs">
-      <dt>The towers are reproducible by nine trivial numbers</dt>
+      <dt>Much of what the towers compute is also in a handful of counts</dt>
       <dd>A random forest on nine scalars — molecular weight, atom counts and the like, none
-      of which describe the interface — reaches <i>r</i> 0.589 against the network's 0.644.
-      Pocket atom count on its own accounts for R&sup2; 0.416. Whatever the 420,000 tower
-      parameters compute, a handful of counts stands in for most of it.</dd>
+      of which describe the interface — reaches <i>r</i> 0.589 against the network's 0.644,
+      and pocket atom count on its own accounts for R&sup2; 0.416. So a large share of the
+      towers' output overlaps with information that can be written down by hand. The
+      ablation above shows it is not all of it.</dd>
 
-      <dt>It is not the features either</dt>
+      <dt>The gap narrows but does not close on matched features</dt>
       <dd>Handed the same 113 structural features alongside its towers, the network reached
       <i>r</i> 0.626 against the forest's 0.696 on a matched split: closer, still behind. At
       2,959 training complexes bagged trees on well-built features are hard to beat, and the

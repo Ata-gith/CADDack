@@ -348,10 +348,11 @@ def test_both_models_have_a_schematic_and_the_counts_add_up():
     assert 6 + 1 + 6 + 100 + 1024 == 1137
 
 
-def test_network_schematic_marks_where_it_fails():
-    """The panel exists to explain a failure, so the schematic has to show it.
-    The pooling step is the failure: summing over atoms discards which atom
-    faced which, and that is the whole argument."""
+def test_network_schematic_marks_the_pooling_step():
+    """The deployed bundle is the sum-readout model, whose pooling step discards
+    which atom faced which. The schematic has to show that, and the panel has to
+    describe what each model reads rather than ranking them, because the forest
+    and the network answer different questions."""
     html = (BUNDLE.parent / "fusion.html").read_text()
     net = html[html.index("<h2>Network prediction</h2>"):]
     net = net[:net.index("</section>")]
@@ -360,7 +361,11 @@ def test_network_schematic_marks_where_it_fails():
         "the pooling step must be marked as the failure, not drawn as a normal box")
     assert "add their atoms together" in net
     assert "not which ligand atom was facing which pocket atom" in net
-    assert "Why it fails" in net, "the panel must say plainly why it fails"
+    assert "What the geometry tower reads" in net, (
+        "the panel must describe what the tower reads")
+    for framing in ("fails in an instructive", "Why it fails"):
+        assert framing not in net, (
+            f"{framing!r} ranks the models instead of describing them")
     # The claims the explanation rests on, each measured and recorded in README.
     for claim in ("0.589", "0.416", "0.626", "0.696"):
         assert claim in net, f"the failure argument cites {claim} and must keep it"

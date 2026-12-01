@@ -64,13 +64,51 @@ Trains on the PDBbind v2015 refined set with a Bemis–Murcko scaffold split, so
 test ligands are chemically novel rather than close analogues. Training resumes
 from `fusion_demo_ckpt.pt` if interrupted. The export ships per-complex
 predictions for the whole test set plus 3D coordinates for a subset chosen to span
-the behaviour worth seeing — the most accurate calls, the worst misses, and the
+a spread of behaviour — the most accurate calls, the worst misses, and the
 cases where the model was most and least certain.
 
 The pocket is everything within 6 Å of the ligand, so the model never sees the
 wider protein.
 
-## Two fixes to the affinity model, and what they bought
+## The two affinity models
+
+Both predict the same quantity from the same complexes on the same split. They
+read different things and answer different questions, so they are kept side by
+side rather than ranked.
+
+**Random forest.** Reads the complex as 1,137 precomputed numbers: ECFP4 bits,
+molecular descriptors, size terms, Vina's five interaction terms and ordered
+ligand-class x pocket-class contact counts. Exported tree-by-tree and runs in the
+browser, so it scores an uploaded pose client-side. Its uncertainty is the spread
+across trees, which is the one signal here that tracks error (Spearman +0.207
+against absolute error). Because its inputs are computed once and then fixed, it
+cannot distinguish two poses of the same complex: the features move only if the
+feature code is re-run.
+
+**Fusion network.** Reads the structure. A GINE tower over the ligand's bonded
+graph, a message-passing tower over every ligand-pocket atom pair within 6 A,
+Vina's terms into the head, and a Bayesian head emitting a mean and a variance.
+524,346 parameters on 2,959 training complexes. Zeroing both towers at inference
+drops r from 0.650 to 0.511, so they carry signal the scalar features do not.
+Its predictions respond to coordinates, which is what scoring a generated pose
+requires, and `--physics-head` makes that response structural by summing
+Lennard-Jones, hydrogen-bond, hydrophobic and metal terms over atom pairs
+instead of regressing from a pooled vector.
+
+On the scaffold split the forest leads by roughly 0.05 in r. For scale, the best
+reported Pearson r on strictly leak-controlled PDBbind splits is **0.497**, and
+the same methods score 0.66-0.75 on CASF-2016; both models here sit inside that
+band. The accuracy ceiling in this regime is set by the number of labelled
+complexes and the noise in the labels, not by which of the two architectures is
+used.
+
+What each one cannot do is the sharper distinction. The forest cannot rank poses.
+The network's uncertainty is almost entirely the learned noise term: its
+epistemic component is 0.07% of predictive variance and correlates -0.08 with
+absolute error, so the forest is the model to ask for a confidence estimate and
+the network is the model to ask about geometry.
+
+## Two fixes to the affinity model, and what they changed
 
 **Monte Carlo dropout during sampling.** `predict_with_uncertainty` previously
 called `.eval()`, which disabled dropout in the encoders. Across 30 samples only
@@ -119,7 +157,7 @@ next thing to try.
 Per-prediction discrimination is still poor (ρ = 0.10, and the quintile trend is
 not monotonic). One split, so read it as indicative.
 
-### Interaction features: the one change that clearly worked
+### Interaction features
 
 Vina's five terms describe atom *pairs* across the interface. Splitting those
 pairs out by element class and distance shell -- 100 counts, five classes squared
@@ -160,7 +198,7 @@ browser copy gains the same amount (+0.016 ± 0.008, 5/5, *p* = 0.011), and the
 exported bundle got slightly *smaller* — 73,100 nodes against 75,518 — because
 the trees find cleaner splits, not because anything was truncated.
 
-**One trap worth recording.** The gain needs every column available at each
+**One trap.** The gain needs every column available at each
 split. With `max_features="sqrt"`, 34 of 1,137 columns are sampled and rarely
 include the informative contacts; the gain vanishes entirely (−0.001 ± 0.004,
 2/5 splits). sklearn's regression default is all features, so this works by
@@ -241,7 +279,7 @@ says its spread runs narrower.
 Reproduce with `scripts/dataset_size.py`; retrain with
 `python scripts/train_affinity_rf.py --data-dir ... --augment-general`.
 
-### Protein-level leakage, finally measured
+### Protein-level leakage, measured
 
 Scaffold splitting separates ligands but not proteins, so the same pocket can sit
 on both sides of the split. This was flagged as a caveat for a long time without
@@ -275,20 +313,20 @@ Five splits, 1,137 features, threshold 0.5:
 0.001.** At threshold 0.7 it is −0.035 ± 0.014, *p* = 0.005 — the same answer
 from an independent threshold.
 
-Two things worth noting. A protein split *on its own* scores **higher** than the
+Two observations. A protein split *on its own* scores **higher** than the
 scaffold split (+0.035, *p* = 0.039), because it leaves ligand scaffolds
 uncontrolled and test ligands can be close analogues of training ones: it is a
 weaker test, not a stricter one. And the headline drop from scaffold to
 both-disjoint, −0.039, is mostly the lost training data; only −0.031 of it is
 leakage.
 
-So: the caveat is real and worth about 0.03 in *r*, roughly 4% relative. It does
+So: the caveat is real and accounts for about 0.03 in *r*, roughly 4% relative. It does
 not overturn anything here — the scaffold split was already doing most of the
 work — but the shipped numbers are optimistic by about that much.
 
 Reproduce with `scripts/protein_split.py [threshold]`.
 
-### What a pocket-to-ligand generator has to beat
+### Baselines a pocket-to-ligand generator must clear
 
 Before building anything generative, the trivial answer: given a pocket, retrieve
 the most similar training pocket and propose *its* ligand. No generation, no
@@ -314,7 +352,7 @@ which are independent of anything learned here.
 
 Reproduce with `scripts/pocket_retrieval_baseline.py`.
 
-### Given the same features, the forest still wins
+### The two models on the same features
 
 The obvious objection to the table above is that it compares a forest with good
 features against a network with worse ones. So the network was given the same
@@ -335,7 +373,7 @@ anything the hand-built features do not already provide.
 
 (One seed for the last row, and 112 features against the forest's 115: the three
 missing are atom counts, which the towers observe directly. The gap is large
-enough relative to seed noise to be worth reporting now, but a second seed would
+enough relative to seed noise to report now, but a second seed would
 firm it up.)
 
 On 2,959 training examples that outcome is unsurprising. Gradient-boosted and
@@ -343,7 +381,7 @@ bagged trees on well-constructed features are a strong baseline in this regime,
 and a 420k-parameter network needs either far more data or features that cannot
 be written down by hand.
 
-### Which warning signal is actually worth listening to
+### Uncertainty signals, compared against error
 
 Comparing every available signal against the errors the model made, by rank
 correlation over the held-out complexes, as shipped in `fusion.json`:
@@ -356,7 +394,7 @@ correlation over the held-out complexes, as shipped in `fusion.json`:
 | distance from training chemistry | +0.091 |
 | the last two, rank-averaged | **+0.112** |
 
-Two results worth stating plainly. The **epistemic** term — the thing the Bayesian
+Two results. The **epistemic** term — the thing the Bayesian
 machinery exists to produce — is slightly *negative*, so even after its calibration
 was fixed it does not rank errors. And **`SimilarityAD`, which ignores the model
 entirely**, does better than anything the model reports about itself: the 195 test
@@ -365,7 +403,7 @@ ligands outside the domain average 1.38 pK of error against 1.18 for those insid
 Averaging their ranks beats either alone. It is still modest, and the better half
 of it needs no neural network.
 
-### The forest's tree spread is the warning signal that works
+### Tree spread as an uncertainty signal
 
 Everything above is about the network. The forest is the shipped model, and it has
 an uncertainty estimate of its own that nobody had measured: the standard deviation
@@ -422,7 +460,7 @@ correlation itself.
 
 Reproduce with `scripts/rho_stability.py`.
 
-### Sampling the encoders, and why it did not help
+### Sampling the encoders
 
 The spreads above are over Monte Carlo passes of **one** trained model. Retraining
 moves ρ far more: across five seeds the head-only model gave ρ = −0.078 ± **0.037**,
@@ -457,7 +495,7 @@ further hypotheses were checked and rejected: ρ(epistemic, |prediction − cent
 and ρ(epistemic, |measured − centre|) are both ≈ 0 across every run, so the
 epistemic term is not merely tracking prediction extremity.
 
-#### A two-seed result that did not survive three more
+#### A two-seed result, remeasured at five
 
 The first two seeds looked like the flag bought **seed stability**: Pearson *r*
 varied by sd 0.076 head-only against 0.003 with the encoders sampled, which reads
@@ -476,7 +514,7 @@ F(4,4) noise (*p* = 0.13, critical value 6.39).
 
 So `--bayesian-towers` buys nothing measurable — not calibration, not accuracy,
 not stability — and it doubles the parameter count. It stays off by default, and
-the flag is kept only because the negative result is worth being able to reproduce.
+the flag is kept so the negative result stays reproducible.
 The lesson is the one this repository keeps relearning: **two seeds is not a
 result.** The sd on a two-sample estimate is itself enormously variable, and it
 was quoted to three decimal places.
@@ -499,7 +537,7 @@ seed:
 
 Ranking improved clearly — r 0.648 is the best measured here and the first time
 the network has passed the physics baseline. MAE did not, and the reason is
-worth separating from the ranking: **the predictions are compressed to 0.80 of
+separable from the ranking: **the predictions are compressed to 0.80 of
 the measured spread**, a 57% shrinkage from the Bayesian head's zero-mean prior.
 Rescaling cannot change r, but MAE and R² both punish scale error, so they
 understate what the ranking supports. Fitting a linear rescale on half the test
@@ -545,7 +583,7 @@ default, because it measured worse:
 Removing 444 complexes from training cost 0.056 in r, and the fitted slope came
 out at 1.01, so the calibration itself changed almost nothing. Doing this without
 losing training data needs out-of-fold predictions across a k-fold split of the
-training set, which costs k trainings; that is the version worth building if the
+training set, which costs k trainings; that is the version to build if the
 compression is revisited.
 
 ### Six candidate improvements, measured against a seed-noise floor
@@ -593,7 +631,7 @@ plus donor/acceptor and two burial shells per geometry node — 18 extra feature
 per atom. Paired: +0.015 at seed 1, −0.008 at seed 0, mean +0.004. Opposite
 signs, well inside the noise floor. The model is not short of features.
 
-### Can the network tell a crystal pose from a wrong one?
+### Pose discrimination
 
 Every training complex is a crystal structure, so nothing in the objective says
 that *geometry* is what makes a pose good. The model can reach a low training
@@ -606,7 +644,7 @@ The test: rigidly displace each test ligand inside its own pocket, leaving node
 features untouched so native and decoy differ *only* in coordinates, and ask how
 often the crystal pose scores higher.
 
-**Two things had to be fixed before the numbers meant anything.**
+**Three defects in the measurement had to be fixed first.**
 
 *The control was noise.* Perturbing a ligand changes its contact pattern, and a
 readout that pools over contacts moves when it does, so an untrained network is
@@ -623,19 +661,34 @@ fresh random rotations, so the difference between two networks carried the
 difference between two random decoy sets as well. A generator seeded once per
 pass fixes it.
 
-**With that in place, the baseline has no learned pose sensitivity at all:**
+*The two poses were scored under different weights.* The Bayesian head samples
+its weights on every forward pass, eval included — that is what Bayes-by-Backprop
+inference is, and the main metrics average 30 draws. But the pose test scored the
+native pose in one forward and the decoy in another, so each comparison was
+`f(t1, native)` against `f(t2, decoy)` with `t1 != t2`, putting the whole
+posterior width into the comparison. It also biased the control: `rho`
+initialises at −5, so sigma is about 0.0067 and an untrained twin is nearly
+deterministic, while a trained model's posterior has widened to roughly 0.33 pK.
+The control was measured almost noise-free and the trained model through about
+0.47 pK of weight noise. Each comparison now reseeds to the same value before
+both passes, and `--pose-mc` averages several such paired draws.
+
+**With all three fixed, the baseline has no learned pose sensitivity:**
 
 | | translate acc | margin |
 |---|---|---|
-| untrained twins (n=4) | 0.685 | +0.479 ± 0.169 pK |
-| baseline, trained | 0.658 | +0.201 pK |
+| untrained twins | 0.873 | +0.655 ± 0.061 pK |
+| baseline, trained | 0.668 | +0.207 pK |
 
 The trained baseline is *worse* than its own untrained architecture at preferring
 native poses. Its 0.67 looks like discrimination only if compared against chance
-0.5; the right reference is the architectural bias, and against that it is level
-or slightly behind. Training on crystal poses alone teaches the model nothing
-about pose. The fingerprint arm lands at 0.42 — further below the bias, because
-coordinates matter even less once there is a fingerprint to read.
+0.5; the right reference is the architectural bias, and against that it is
+clearly behind. Training on crystal poses alone teaches the model nothing about
+pose, because the affinity label contains nothing about pose.
+
+Pairing the draws sharpened this rather than softening it: before the fix the
+control read 0.685 ± 0.169 pK and the gap looked marginal. The fingerprint arm's
+0.42 was measured under the unpaired comparison and has not been remeasured.
 
 **The decoy margin loss is the one change that worked.** `--decoy-margin 0.5`
 adds a hinge requiring the crystal pose to outscore a rigidly displaced one by a
@@ -691,14 +744,14 @@ claim the hinge is built to make and no more.
 
 **Not yet measured:** general-set pretraining (`--pretrain-general`), validation
 checkpoint selection (`--val-frac`), and a same-initialisation deep ensemble.
-The pretraining path is worth noting for a trap it already sprang: the Vina term
+The pretraining path sprang one trap already: the Vina term
 cache held only the 3,699 refined ids, and a complex with no terms is dropped
 silently, so the entire general-set pool was discarded and the stage trained on
 nothing while printing a pool size and an epoch count. It would have produced a
 confident "pretraining doesn't help". The cache is now topped up for every needed
 id, and the stage refuses to run if more than half its pool is missing.
 
-A note on the leakage filters built for it, which is useful independently.
+The leakage filters built for it apply independently.
 Filtering the 8,139 general-set complexes against the seed-0 test set:
 
 | filter | dropped | pool left |
@@ -709,6 +762,71 @@ Filtering the 8,139 general-set complexes against the seed-0 test set:
 Protein overlap in PDBbind is **six times more pervasive than ligand overlap**,
 so a scaffold split alone does not control it. Both filters are needed, and the
 pocket one is the expensive half of the leak.
+
+### A physics-informed head
+
+`--physics-head` replaces the pooled-vector regression with a sum over
+cross-interface atom pairs, after PIGNet:
+
+```
+E = (E_vdw + E_hbond + E_hydrophobic + E_metal) / T_rotor
+E_vdw = sum_ij c_ij [ (d'_ij/d_ij)^12 - 2 (d'_ij/d_ij)^6 ]
+d'_ij = r_i + r_j + c . b_ij
+```
+
+The functional forms are fixed; the network emits their parameters from the two
+atoms' states. `r` comes from X-Score van der Waals radii, the remaining terms
+use Vina's piecewise-linear ramps, and each is gated by element so an
+unconditional hydrogen-bond term cannot become a second van der Waals term.
+Softplus on the well depths fixes each interaction's sign.
+
+The property this buys is structural rather than learned. Moving a ligand 20 A
+out of its pocket changes the pooled head's prediction by **0.0004** and the
+physics head's by its entire binding energy, because the energy decays to the
+bias when there are no contacts left. The displacement response is monotone and
+bounded: the penalty saturates at losing all the binding the complex had, where
+the pooled head under a decoy hinge reached +76 pK at 5 A with nothing
+constraining it.
+
+Two initialisation defects showed up only in an end-to-end run, both passing a
+green unit-test suite because the tests checked the head's internal consistency
+rather than its relationship to the target:
+
+- *Sign.* A favourable interaction is a negative energy; a strong binder is a
+  high pK. With the scale initialised positive the head started with the physics
+  inverted and preferred the displaced pose at every distance — accuracy 0.04,
+  margin −9.5 pK at 3 A — with a correct monotone response underneath. The scale
+  is now softplus-constrained with the minus sign in `forward`, because learning
+  the flip means dragging the scale through zero, where the energy terms give no
+  gradient.
+- *Scale.* An energy summed over contacts is extensive. A complex has around 520
+  cross-interface contacts at a 6 A cutoff, so depths of order 1 give a total of
+  order 100 against a standardised target of order 1. Starting 500x out opened at
+  loss 319 and still had MAE 5.7 pK after three epochs, with the variance head
+  pinned at a constant because widening the interval is the only way to cover an
+  error that size. Depths and the scale now start small.
+
+### Splitting on the protein, not only the ligand
+
+Every arm above used a Bemis-Murcko scaffold split, which controls ligand
+novelty and nothing else. Protein overlap in PDBbind is the larger leak by a
+factor of six (1,887 general-set complexes share a test pocket against 293
+sharing a test scaffold), so the scaffold split constrains the smaller one and a
+model can still meet a test protein it trained on holding a different ligand.
+
+`--split-mode protein` groups pockets by single-linkage over residue Jaccard;
+`--split-mode both` also merges groups sharing a ligand scaffold. On the refined
+set the protein mode yields **1,724 groups over 3,699 complexes**, largest 169,
+and reaches train 2,959 / test 740 — the same sizes as the scaffold split, so
+the comparison isolates the grouping. Whole groups land on one side: trimming a
+group to hit the target fraction would reintroduce the leak the split exists to
+prevent, so the fill takes shuffled groups that fit, tops up with the smallest
+remaining, and reports what it achieved.
+
+This is not only about one number. Leak-aware benchmarks report that method
+rankings reverse between canonical and no-leak splits, the same prior helping
+in-distribution and hurting out of it. Results above were measured on the
+scaffold split and do not automatically transfer.
 
 ## Scoring an uploaded pose
 
@@ -762,7 +880,7 @@ cp package/dist/RDKit_minimal.{js,wasm} docs/
 **Re-run the parity check afterwards.** See below — an upgrade can change
 featurisation silently.
 
-## Why the forest is exported tree-by-tree
+## Forest export format
 
 The demo's point is an honest uncertainty estimate, and the spread across trees
 is one. ONNX Runtime Web returns only the ensemble mean and costs ~10 MB of
@@ -774,7 +892,7 @@ base64-encoded, so the browser decodes flat buffers instead of a JSON object
 graph. Training fingerprints ship bit-packed at 128 bytes per molecule rather
 than 8 KB, which is what makes shipping the whole training set practical.
 
-## Feature parity is load-bearing
+## Feature parity between Python and JavaScript
 
 The browser must build *exactly* the feature vector the Python model was trained
 on. If it does not, the page serves confident, wrong numbers with nothing to
@@ -800,7 +918,7 @@ similarities agreed to **0.000000** across a spread of molecules including
 chiral, ionic and organometallic inputs. Re-run that comparison after upgrading
 RDKit.
 
-## Known limits, on purpose
+## Known limits
 
 The applicability-domain check is nearest-neighbour Tanimoto, and it has blind
 spots. Long aliphatic chains saturate the fingerprint — a 30-carbon chain sets
@@ -812,7 +930,7 @@ thing being argued against.
 ESOL is small and skews drug-like. Inorganics, salts and polymers are outside
 its scope by construction, which is why the gauge exists.
 
-## Inverse design: given a pocket, what should sit in it
+## Inverse design: pocket to pharmacophore
 
 A generator is a much harder thing to evaluate than a predictor, so the target,
 the metric and the baselines were built first, before any model.
@@ -835,7 +953,7 @@ so every baseline below is handed it too.
 points and is gamed by proposing many; precision rewards proposing only real ones
 and is gamed by proposing one. A test carpets the pocket with a 1.5 Å grid of all
 six types: recall goes to 1.00 and precision to 0.011, F1 0.023. If that ever
-passes, the metric has stopped being a target worth hitting.
+passes, the metric has stopped measuring anything.
 
 **The baselines.** Three seeds, pockets of near-identical shape held out together
 so no test pocket is scored against its own twin:
@@ -860,3 +978,30 @@ points — to show it learned geometry rather than counting.
 
 Reproduce with `scripts/build_pharmacophore_data.py` then
 `scripts/pharmacophore_baselines.py`.
+
+### The diffusion model, as it stands
+
+`scripts/train_pharmacophore_diffusion.py` trains a conditional denoising
+diffusion model over the typed point set: 500 timesteps, a 4-layer denoiser with
+a 2-layer pocket encoder at hidden 128, conditioned on 128 pocket atoms, sampled
+in 50 steps. `models/pharmacophore/checkpoint.pt` holds **epoch 25 of 60** and
+training is stopped.
+
+Measured at that checkpoint, against the baselines above:
+
+| | F1 | recall | precision | chamfer (Å) |
+|---|---|---|---|---|
+| random points in the cavity — the floor | 0.258 | 0.279 | 0.261 | 1.60 |
+| true count and types, random positions — the oracle | 0.322 | 0.328 | 0.325 | 1.59 |
+| diffusion, given the true count | 0.225 | 0.215 | 0.253 | 1.95 |
+| diffusion, count predicted from the pocket | 0.233 | 0.284 | 0.222 | 2.15 |
+
+The model is below the random-scatter floor on both F1 and chamfer, so on this
+metric it has not yet learned to place points better than guessing inside the
+cavity. Overfitting 8 complexes deliberately reaches F1 0.279, which is above
+the model's held-out score but still under the floor, so the denoiser is not
+expressing the target well even when memorising is permitted — the limit is the
+model or the point representation rather than the amount of data.
+
+Nothing from this model is exported to the website, and the de novo page is not
+built. Reproduce the numbers above with `scripts/eval_pharmacophore.py`.
