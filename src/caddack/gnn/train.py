@@ -30,6 +30,25 @@ def _split_indices(n: int, test_size: float = 0.2, seed: int = 42):
     return order[:cut], order[cut:]
 
 
+def _scaffold_split_indices(smiles, test_size: float = 0.2, seed: int = 42):
+    """Hold out whole Bemis-Murcko scaffolds, as the QSAR models here do.
+
+    A random split lets a test molecule sit beside a near-twin in training, and
+    on MoleculeNet's classification sets that inflates the score substantially.
+    Reporting a random-split number in a project whose stated standard is
+    scaffold splitting is the first thing a reader checks, so the same splitter
+    the rest of the repo uses is available here too.
+    """
+    import pandas as pd
+
+    from caddack.qsar.split import scaffold_split
+
+    frame = pd.DataFrame({"smiles": list(smiles)})
+    train_idx, test_idx = scaffold_split(frame, smiles_col="smiles",
+                                         test_size=test_size, seed=seed)
+    return list(train_idx), list(test_idx)
+
+
 def _prepare_frame(df, smiles_col: str, target_col: str, task: str, positive_threshold: float | None):
     if smiles_col not in df or target_col not in df:
         raise ValueError(f"Missing required columns {smiles_col!r} and/or {target_col!r}")
@@ -69,6 +88,7 @@ def train_from_csv(
     test_size: float = 0.2,
     seed: int = 42,
     positive_threshold: float | None = None,
+    split: str = "random",
 ) -> dict[str, float]:
     (torch, F, DataLoader, accuracy_score, roc_auc_score,
      mean_absolute_error, r2_score) = _require_torch_geometric()
@@ -80,11 +100,39 @@ def train_from_csv(
     df = pd.read_csv(csv_path)
     data_df = _prepare_frame(df, smiles_col=smiles_col, target_col=target_col,
                              task=task, positive_threshold=positive_threshold)
-    dataset = build_pyg_dataset(data_df[smiles_col].tolist(), data_df[target_col].tolist())
+    # Parse once up front to find which rows survive, so the frame and the
+    # dataset stay index-aligned. build_pyg_dataset drops SMILES RDKit cannot
+    # read, which shifts every index after the first bad row -- harmless for a
+    # random split taken over dataset positions, but it would silently point a
+    # scaffold split at the wrong molecules. Filter first, then build strictly,
+    # so any remaining parse failure raises instead of desynchronising.
+    from caddack.gnn.datasets import smiles_to_graph_arrays as _parse_check
+
+    keep = []
+    for i, smi in enumerate(data_df[smiles_col].tolist()):
+        try:
+            _parse_check(smi)
+        except ValueError:
+            continue
+        keep.append(i)
+    if len(keep) < len(data_df):
+        print(f"  {len(data_df) - len(keep)} unparseable SMILES dropped")
+        data_df = data_df.iloc[keep].reset_index(drop=True)
+    dataset = build_pyg_dataset(data_df[smiles_col].tolist(),
+                                data_df[target_col].tolist(),
+                                skip_invalid=False)
+    assert len(dataset) == len(data_df), "dataset and frame must stay aligned"
     if len(dataset) < 4:
         raise ValueError("Need at least 4 valid molecules to train/evaluate")
 
-    train_idx, test_idx = _split_indices(len(dataset), test_size=test_size, seed=seed)
+    if split == "scaffold":
+        train_idx, test_idx = _scaffold_split_indices(
+            data_df[smiles_col].tolist(), test_size=test_size, seed=seed)
+    elif split == "random":
+        train_idx, test_idx = _split_indices(len(dataset), test_size=test_size,
+                                             seed=seed)
+    else:
+        raise ValueError(f"split must be 'random' or 'scaffold', got {split!r}")
     train_set = [dataset[i] for i in train_idx]
     test_set = [dataset[i] for i in test_idx]
 

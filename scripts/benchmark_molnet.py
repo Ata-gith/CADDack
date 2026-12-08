@@ -7,12 +7,17 @@ Datasets (plain SMILES CSVs from the DeepChem S3 mirror):
   - BBBP      (classification) : blood-brain-barrier penetration, ~2039 mols
   - BACE      (classification) : beta-secretase inhibition, 1513 mols
 
-Runs ``caddack.gnn.train.train_from_csv`` end-to-end (random 80/20 split) and
-prints a summary table. Unparseable SMILES are skipped by the loader itself.
+Runs ``caddack.gnn.train.train_from_csv`` end-to-end and prints a summary table.
+Unparseable SMILES are skipped by the loader itself.
+
+``--split scaffold`` holds out whole Bemis-Murcko scaffolds, which is the standard
+the rest of this repo reports against. The published MoleculeNet leaderboards use
+a random split, and on the classification sets the difference is large, so the
+two are not comparable and the table records which one produced each number.
 
 Usage:
     python scripts/benchmark_molnet.py --download --data-dir /tmp/molnet \\
-        --outdir /tmp/molnet_runs --epochs 40 --model gine
+        --outdir /tmp/molnet_runs --epochs 40 --model gine --split scaffold
 """
 from __future__ import annotations
 
@@ -62,7 +67,8 @@ def download(data_dir: Path) -> None:
         urllib.request.urlretrieve(url, dest)
 
 
-def run(data_dir: Path, outdir: Path, epochs: int, model: str) -> list[dict]:
+def run(data_dir: Path, outdir: Path, epochs: int, model: str,
+        split: str = "random") -> list[dict]:
     results = []
     for name, (_url, smiles_col, target_col, task) in DATASETS.items():
         csv_path = data_dir / _fname(name)
@@ -94,6 +100,7 @@ def run(data_dir: Path, outdir: Path, epochs: int, model: str) -> list[dict]:
             hidden_channels=128,
             num_layers=3,
             test_size=0.2,
+            split=split,
             seed=42,
         )
         elapsed = time.perf_counter() - t0
@@ -115,6 +122,9 @@ def main():
                     help="download missing datasets before running")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--model", default="gine", choices=["gine", "gcn"])
+    ap.add_argument("--split", default="random", choices=["random", "scaffold"],
+                    help="random matches the published leaderboards; scaffold "
+                         "matches the standard this repo reports against")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
 
@@ -126,7 +136,7 @@ def main():
         print("Downloading datasets ...")
         download(data_dir)
 
-    results = run(data_dir, outdir, args.epochs, args.model)
+    results = run(data_dir, outdir, args.epochs, args.model, args.split)
 
     print("\n\n================ SUMMARY ================")
     print(f"{'Dataset':<10} {'Task':<15} {'N':>5} {'metric1':>18} {'metric2':>12} {'time':>7}")

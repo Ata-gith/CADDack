@@ -10,8 +10,10 @@ and honest evaluation throughout.
   the closest matches in a 902-molecule reference set ranked by Tanimoto, plus a solubility
   estimate. Fingerprinting and search run in your browser.
 - **[Binding affinity](https://ata-gith.github.io/CADDack/fusion.html)** — held-out
-  predictions from the Bayesian two-tower model, with a check of whether its reported
-  uncertainty tracks its errors. It barely does, and the page says so.
+  predictions from the recommended model, a random forest on interaction features, with
+  the Bayesian two-tower network shown alongside it as an uncertainty experiment that
+  does not beat it. The page also checks whether each model's reported uncertainty
+  tracks its errors: the forest's tree spread does, the network's does not.
 
 ---
 
@@ -30,8 +32,12 @@ Four things it tries to do properly:
 
 - **Honest splits.** Train/test splits hold out whole Bemis–Murcko scaffolds, so test
   molecules are structurally novel rather than cousins of the training set.
-- **Honest uncertainty.** The affinity model is Bayesian and separates *epistemic*
-  uncertainty (which shrinks with more data) from *aleatoric* noise (which doesn't).
+- **Honest uncertainty.** Every prediction carries an interval, and the intervals are
+  checked against the errors rather than assumed. The recommended model uses the spread
+  across forest trees, which does track error (Spearman +0.21). A Bayesian two-tower
+  variant separating *epistemic* from *aleatoric* uncertainty is kept in `caddack.gnn`
+  as an experiment: its epistemic term is 0.07% of predictive variance and correlates
+  -0.08 with error, so it is reported as a negative result, not a feature.
 - **Honest scope.** An applicability domain flags predictions on chemistry the model
   never saw, instead of extrapolating confidently.
 - **Honest reporting.** Metrics come from repeated splits with a standard deviation,
@@ -118,8 +124,22 @@ one to judge it by.
 The gap between those rows is mostly a lesson: Vina samples torsions but keeps ring
 conformations fixed, so starting from a re-embedded conformer costs real accuracy.
 
-**2D GNNs on MoleculeNet** (random split): GINE reaches ESOL R² 0.74, BBBP AUC 0.834,
-BACE AUC 0.721 — beating GCN on every dataset, as expected, since it uses bond features.
+**2D GNNs on MoleculeNet.** GINE beats GCN on every dataset, as expected, since it uses
+bond features. Both splits are reported because they are not comparable: the published
+leaderboards use a random split, and this repo's standard elsewhere is scaffold
+splitting. Random-split numbers are the optimistic ones, and the classification sets are
+where the difference bites.
+
+| dataset | metric | random split | scaffold split |
+|---|---|---|---|
+| ESOL | R² | 0.74 | *pending rerun* |
+| BBBP | AUC | 0.834 | *pending rerun* |
+| BACE | AUC | 0.721 | *pending rerun* |
+
+Note the comparison that matters for this repo: GINE's random-split ESOL R² of 0.74 is
+already below the **0.78 the classical scaffold-split model reaches**, and a scaffold
+split can only lower it. The 2D GNN is not the strongest result here; the classical
+QSAR model is. Reproduce with `--split scaffold` or `--split random`.
 
 Reproduce any of these with the scripts in `scripts/`.
 
