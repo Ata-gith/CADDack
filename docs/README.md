@@ -29,6 +29,8 @@ run. GitHub Pages serves this directory as-is.
 | `fusion.html` / `fusion.js` | Affinity page: parity plot, reliability chart, 3D viewer |
 | `affinity.json` | Forest + held-out predictions, from `scripts/train_affinity_rf.py` |
 | `fusion.json` | Network predictions, uncertainty and 3D coordinates, from `scripts/build_fusion_demo.py` |
+| `fusion_protein.json` | The same network trained with `--split-mode protein`, for the split panel |
+| `fusion_both.json` | The same network trained with `--split-mode both`, for the split panel |
 | `style.css` | Design tokens and components shared by both pages |
 | `3Dmol-min.js` | 3Dmol.js, vendored from npm, for the binding-site viewer |
 | `RDKit_minimal.js` / `.wasm` | RDKit's MinimalLib, vendored from npm (see below) |
@@ -839,14 +841,57 @@ factor of six (1,887 general-set complexes share a test pocket against 293
 sharing a test scaffold), so the scaffold split constrains the smaller one and a
 model can still meet a test protein it trained on holding a different ligand.
 
-`--split-mode protein` groups pockets by single-linkage over residue Jaccard;
-`--split-mode both` also merges groups sharing a ligand scaffold. On the refined
-set the protein mode yields **1,724 groups over 3,699 complexes**, largest 169,
-and reaches train 2,959 / test 740 — the same sizes as the scaffold split, so
-the comparison isolates the grouping. Whole groups land on one side: trimming a
-group to hit the target fraction would reintroduce the leak the split exists to
-prevent, so the fill takes shuffled groups that fit, tops up with the smallest
-remaining, and reports what it achieved.
+`--split-mode protein` groups pockets by single-linkage over residue Jaccard and
+holds out whole groups. On the refined set it yields **1,724 groups over 3,699
+complexes**, largest 169, and reaches train 2,959 / test 740 — the same sizes as
+the scaffold split, so the comparison isolates the grouping. Whole groups land on
+one side: trimming a group to hit the target fraction would reintroduce the leak
+the split exists to prevent, so the fill takes shuffled groups that fit, tops up
+with the smallest remaining, and reports what it achieved.
+
+`--split-mode both` builds on that test set rather than on a combined grouping.
+It takes the protein-disjoint test set, then drops the *training* complexes
+sharing a test scaffold — 882 of 2,959 at seed 0. Clustering on the union of the
+two relations instead does not work: A shares a pocket with B and B shares a
+scaffold with C, so single linkage chains through both and one component absorbs
+1,945 of 3,699 complexes. A component that large cannot fit a 20% test target, so
+it lands entirely in training and the test set is drawn from the small leftover
+groups, which is a biased sample rather than a strict one. The first
+implementation did exactly that and reported *r* 0.486; that number measured the
+bug and is not in the table below. `scripts/protein_split.py` had the right
+construction all along, and the two now match.
+
+**What the network scores.** Two seeds per arm, same architecture, same
+twelve epochs, differences taken within a seed. The seed noise measured on this
+setup is 0.024 in *r*, which is the bar a difference has to clear:
+
+| split | Pearson *r* | MAE | training complexes |
+|---|---|---|---|
+| scaffold (as shipped) | 0.652 ± 0.003 | 1.137 ± 0.023 | 2,959 |
+| protein groups only | 0.583 ± 0.014 | 1.242 ± 0.023 | 2,959 |
+| both disjoint | 0.575 ± 0.014 | 1.287 ± 0.047 | 2,072 ± 7 |
+
+Paired within seed, the protein split costs the network **−0.069 ± 0.017** and
+the both-disjoint split **−0.077 ± 0.011**. Both clear the noise bar; with two
+seeds the interval around them is wide, so read them as the size of an effect
+rather than a precise one.
+
+The contrast with the forest is the result here. On the protein-only arm the
+forest does not drop at all (+0.004, *p* = 0.821) while the network loses 0.069.
+Holding out the ligand's chemistry and holding out the protein are different
+tests, and the two models are not equally exposed to them: the forest's features
+describe the interface as atom pairs, which transfer to a pocket it has not seen,
+whereas the network also has a route to recognising the pocket itself. Removing
+that route is what the 0.069 measures.
+
+The forest stays ahead on every arm, and the stricter the split the further
+ahead: 0.052 in *r* on the scaffold arm, 0.090 on both-disjoint. That comparison
+is approximate — the two models were split by different code on different seed
+counts, so the arms are not the same held-out sets — but the direction is
+consistent across all three. The network's both-disjoint row also trains on about
+2,072 complexes rather than 2,959, so part of its drop is the missing data; the
+forest's same-size control attributes roughly two thirds of the equivalent drop
+to exactly that.
 
 This is not only about one number. Leak-aware benchmarks report that method
 rankings reverse between canonical and no-leak splits, the same prior helping

@@ -31,7 +31,11 @@ src/caddack/
 Four things it tries to do properly:
 
 - **Honest splits.** Train/test splits hold out whole Bemis–Murcko scaffolds, so test
-  molecules are structurally novel rather than cousins of the training set.
+  molecules are structurally novel rather than cousins of the training set. For
+  protein-ligand affinity that controls ligand novelty only, so the protein overlap is
+  measured separately, by clustering pockets on residue identity and holding out whole
+  clusters: it costs the forest 0.031 ± 0.009 in *r* and the network 0.069 ± 0.017
+  ([details](docs/README.md#splitting-on-the-protein-not-only-the-ligand)).
 - **Honest uncertainty.** Every prediction carries an interval, and the intervals are
   checked against the errors rather than assumed. The recommended model uses the spread
   across forest trees, which does track error (Spearman +0.21). A Bayesian two-tower

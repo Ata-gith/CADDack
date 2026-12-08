@@ -18,6 +18,7 @@
 let F = null;          // forest bundle
 let N = null;          // network bundle, scaffold split
 let NP = null;         // network bundle, protein-clustered split (may be absent)
+let NB = null;         // network bundle, both splits disjoint (may be absent)
 let byId = {};         // pdb id -> { forest, network }
 let viewer = null;
 // Mid-grey chosen to read against both the light panel (#fff) and the dark one
@@ -233,9 +234,14 @@ window.addEventListener("DOMContentLoaded", async () => {
     // The protein-split bundle is a second, optional artefact. The page has to
     // work without it, so a failed fetch hides that panel rather than killing
     // the load.
-    NP = await fetch("fusion_protein.json")
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
+    [NP, NB] = await Promise.all([
+      fetch("fusion_protein.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch("fusion_both.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
   } catch (e) {
     $("error").textContent = `Could not load the predictions: ${e}`;
     $("error").hidden = false;
@@ -271,14 +277,21 @@ window.addEventListener("DOMContentLoaded", async () => {
   select(withStructure[0]);
 });
 
-// --- the same model, two held-out sets ---------------------------------------
+// --- the same model, three held-out sets -------------------------------------
 // A scaffold split holds out unfamiliar chemistry; a protein-clustered split
-// holds out unfamiliar targets. Which one is used changes the number and, for
-// at least one architectural choice, its sign: adding a 1024-bit ligand
-// fingerprint cost 0.035 in r on the scaffold split and gained 0.061 on the
-// protein split, because a fingerprint is informative exactly when the test
-// ligand's chemistry is familiar. Reporting one number invites reading it as
-// the other.
+// holds out unfamiliar targets; the third holds out both at once. Which one is
+// used changes the number and, for at least one architectural choice, its sign:
+// adding a 1024-bit ligand fingerprint cost 0.035 in r on the scaffold split and
+// gained 0.061 on the protein split, because a fingerprint is informative
+// exactly when the test ligand's chemistry is familiar. Reporting one number
+// invites reading it as the other.
+//
+// The third column trains on fewer complexes than the other two, because
+// removing the training rows that share a test scaffold removes 882 of them.
+// Part of its drop is therefore lost data rather than lost leakage; the forest's
+// same-size random-drop control puts that part at about two thirds.
+
+const signed = (x) => (x >= 0 ? "+" : "\u2212") + Math.abs(x).toFixed(3);
 
 function drawSplitComparison() {
   if (!NP || !NP.complexes || !NP.metrics || !N.metrics) return;
@@ -286,6 +299,9 @@ function drawSplitComparison() {
   const rows = [
     ["new ligand scaffolds", N, "chemistry the model has not seen"],
     ["new protein pockets", NP, "targets the model has not seen"],
+    ...(NB && NB.metrics
+      ? [["both at once", NB, `neither the pocket nor the scaffold, on ${NB.metrics.n_train.toLocaleString()} training complexes`]]
+      : []),
   ];
   const best = Math.max(...rows.map(([, b]) => b.metrics.pearson));
 
@@ -303,13 +319,28 @@ function drawSplitComparison() {
 
   const d = N.metrics.pearson - NP.metrics.pearson;
   const harder = d > 0 ? "proteins" : "scaffolds";
+  // Phrased from the measurement rather than from an expectation: the strictest
+  // column need not be the lowest, and at this seed it is not.
+  const bothLine = NB && NB.metrics
+    ? `The third row, holding out both at once, gives
+       ${NB.metrics.pearson >= 0 ? "+" : ""}${NB.metrics.pearson.toFixed(3)} &mdash;
+       ${signed(NB.metrics.pearson - NP.metrics.pearson)} against the protein column
+       and ${signed(NB.metrics.pearson - N.metrics.pearson)} against the scaffold
+       one &mdash; while training on
+       ${(N.metrics.n_train - NB.metrics.n_train).toLocaleString()} fewer complexes, since
+       the training rows sharing a held-out scaffold have to go. Less data lowers a score
+       on its own, so that row mixes the two effects; the forest, measured against a
+       same-size random-drop control over five splits, attributes about two thirds of its
+       own equivalent drop to the lost data and
+       &minus;0.031 &plusmn; 0.009 to the overlap. `
+    : "";
   $("splitVerdict").innerHTML =
-    `Holding out new ${harder} is the harder test here, by
-     ${Math.abs(d).toFixed(3)} in <i>r</i>. Neither column is the honest one and
-     the other optimistic: they answer different questions, and a feature helps
-     on the axis it covers. A 1024-bit ligand fingerprint added to this model
-     cost 0.035 in <i>r</i> against new scaffolds and gained 0.061 against new
-     proteins &mdash; the same change, opposite signs. Published scorers lose
+    `Holding out new ${harder} is the harder of the first two tests here, by
+     ${Math.abs(d).toFixed(3)} in <i>r</i>. ${bothLine}No column is the honest one
+     with the others optimistic: they answer different questions, and a feature
+     helps on the axis it covers. A 1024-bit ligand fingerprint added to this
+     model cost 0.035 in <i>r</i> against new scaffolds and gained 0.061 against
+     new proteins &mdash; the same change, opposite signs. Published scorers lose
      0.10 to 0.20 in <i>r</i> moving to fully leak-controlled splits, and the
      best reported there is about 0.50.`;
   $("splitPanel").hidden = false;

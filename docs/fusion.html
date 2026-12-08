@@ -465,12 +465,13 @@ svg .bar.err{fill:var(--bad)} svg .bar.unc{fill:color-mix(in srgb,var(--accent) 
 
     <div class="panel" id="splitPanel" hidden
          style="margin-top:22px;padding:18px;border-radius:10px">
-      <h3 class="sub-h" style="margin-top:0">The same model on two held-out sets</h3>
+      <h3 class="sub-h" style="margin-top:0">The same model on three held-out sets</h3>
       <p class="body">A single accuracy number does not say what it is accuracy
-      <em>at</em>. Both columns below are the same architecture, the same seed and the
-      same 2,959 training complexes; only the choice of which 740 are held out
-      differs. One holds out unfamiliar chemistry, the other unfamiliar
-      proteins.</p>
+      <em>at</em>. Every row below is the same architecture and the same seed, trained
+      from scratch; what changes is which 740 complexes are held out. The first holds
+      out unfamiliar chemistry, the second unfamiliar proteins, the third both at
+      once &mdash; and the third pays for it in training data, since the rows sharing a
+      held-out scaffold have to go too.</p>
 
       <div class="h2h">
         <div class="h2hhead">
