@@ -124,22 +124,32 @@ one to judge it by.
 The gap between those rows is mostly a lesson: Vina samples torsions but keeps ring
 conformations fixed, so starting from a re-embedded conformer costs real accuracy.
 
-**2D GNNs on MoleculeNet.** GINE beats GCN on every dataset, as expected, since it uses
-bond features. Both splits are reported because they are not comparable: the published
-leaderboards use a random split, and this repo's standard elsewhere is scaffold
-splitting. Random-split numbers are the optimistic ones, and the classification sets are
-where the difference bites.
+**2D GNNs on MoleculeNet.** Both splits are reported because they are not
+comparable: the published leaderboards use a random split, and the standard
+elsewhere in this repo is scaffold splitting. GINE, 40 epochs, three seeds per
+cell, mean ± sd:
 
 | dataset | metric | random split | scaffold split |
 |---|---|---|---|
-| ESOL | R² | 0.74 | *pending rerun* |
-| BBBP | AUC | 0.834 | *pending rerun* |
-| BACE | AUC | 0.721 | *pending rerun* |
+| ESOL (1,128) | R² | 0.787 ± 0.035 | **0.582 ± 0.126** |
+| FreeSolv (642) | R² | 0.395 ± 0.072 | **0.033 ± 0.023** |
+| BBBP (2,050) | AUC | 0.820 ± 0.021 | 0.817 ± 0.020 |
+| BACE (1,513) | AUC | 0.741 ± 0.034 | 0.715 ± 0.013 |
 
-Note the comparison that matters for this repo: GINE's random-split ESOL R² of 0.74 is
-already below the **0.78 the classical scaffold-split model reaches**, and a scaffold
-split can only lower it. The 2D GNN is not the strongest result here; the classical
-QSAR model is. Reproduce with `--split scaffold` or `--split random`.
+The cost of an honest split falls almost entirely on the regression sets. ESOL
+loses 0.205 in R² and FreeSolv loses 0.362, ending at 0.033 — no usable
+predictive power on 642 molecules once its scaffolds are held out. The two
+classification sets barely move, −0.003 and −0.026, both inside or near one
+standard deviation, so for BBBP and BACE the choice of split is not what decides
+the number.
+
+**The 2D GNN is not the strongest model here.** On a matched scaffold split of
+the same dataset, GINE reaches R² 0.582 ± 0.126 on ESOL against the classical
+descriptor model's **0.78**. The classical QSAR model is the result to judge this
+repo by, and it is the one the live demo ships.
+
+Reproduce with `scripts/benchmark_molnet.py --split scaffold --seed N` (or
+`--split random`).
 
 Reproduce any of these with the scripts in `scripts/`.
 
