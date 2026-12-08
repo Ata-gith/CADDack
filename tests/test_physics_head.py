@@ -314,3 +314,47 @@ def test_initial_scale_matches_a_standardised_target():
     h = torch.randn(n_l + n_p, 32)
     mu = float(head(h, z, pos, is_lig, batch, 1))
     assert abs(mu) < 5.0, f"mu={mu:.1f} at init; a standardised target is O(1)"
+
+
+def test_physics_offset_is_on_by_default_and_inert_without_global_features():
+    """Measured: cutting the mean off from the Vina terms cost 0.210 in r, and
+    adding them back as a linear term recovered 0.151 of it while keeping the
+    learned pose margin physically scaled. So the offset is the default.
+
+    It stays inert when there are no global features to read, which is what
+    keeps `physics_head=True, global_feat_dim=0` a valid build rather than an
+    error.
+    """
+    from torch_geometric.data import Batch, Data
+
+    h, z, pos, is_lig, batch, n_lig = _complex()
+    lig = Data(x=torch.randn(n_lig, 7),
+               edge_index=torch.tensor([[0, 1], [1, 0]]),
+               edge_attr=torch.randn(2, 7))
+    geo = Data(z=z, pos=pos)
+    geo.nfeat = torch.randn(z.shape[0], 9)
+    geo.is_ligand = is_lig
+
+    torch.manual_seed(3)
+    net = FusionAffinityNet.build(
+        ligand_in_channels=7, ligand_edge_dim=7, hidden_channels=H,
+        num_gine_layers=2, num_geo_interactions=1, num_rbf=8, cutoff=6.0,
+        geo_node_feat_dim=9, geo_readout="interaction",
+        bayesian_hidden=[16, 8], physics_head=True)      # no physics_offset given
+    assert net.energy_head.use_offset is False, (
+        "with global_feat_dim=0 there is nothing to offset against")
+    mu, _ = net(Batch.from_data_list([lig]), Batch.from_data_list([geo]))
+    assert torch.isfinite(mu).all()
+
+    # With global features present, the default must actually wire the offset up.
+    torch.manual_seed(3)
+    net2 = FusionAffinityNet.build(
+        ligand_in_channels=7, ligand_edge_dim=7, hidden_channels=H,
+        num_gine_layers=2, num_geo_interactions=1, num_rbf=8, cutoff=6.0,
+        geo_node_feat_dim=9, geo_readout="interaction", global_feat_dim=6,
+        bayesian_hidden=[16, 8], physics_head=True)
+    assert net2.energy_head.use_offset is True, "offset should default to on"
+    geo2 = geo.clone()
+    geo2.gfeat = torch.randn(1, 6)
+    mu2, _ = net2(Batch.from_data_list([lig]), Batch.from_data_list([geo2]))
+    assert torch.isfinite(mu2).all()

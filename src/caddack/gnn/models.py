@@ -354,7 +354,7 @@ class FusionAffinityNet:
         dropout: float = 0.1,
         deterministic_head: bool = False,
         physics_head: bool = False,
-        physics_offset: bool = False,
+        physics_offset: bool = True,
     ):
         torch, nn, F, _, GINEConv, global_add_pool, _ = _require_torch()
         from caddack.gnn.bayes import (  # noqa: F401

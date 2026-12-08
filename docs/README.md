@@ -806,6 +806,31 @@ rather than its relationship to the target:
   pinned at a constant because widening the interval is the only way to cover an
   error that size. Depths and the scale now start small.
 
+**Measured, seed 1, against the 0.650 baseline:**
+
+| arm | r | MAE | R² | pose acc / margin | learned margin |
+|---|---|---|---|---|---|
+| baseline, pooled head | **0.650** | 1.121 | 0.420 | 0.668 / +0.207 pK | −0.448 |
+| `--physics-head --no-physics-offset` | 0.440 | 1.348 | 0.182 | 0.930 / +1.739 pK | +1.431 |
+| `--physics-head` (offset on, default) | 0.591 | 1.195 | 0.336 | 0.846 / +1.174 pK | **+0.865** |
+
+Cutting the mean off from the Vina terms cost 0.210 in r, which is the largest
+effect measured in this project and far more than the "r stays put" the PIGNet
+result suggested. The diagnosis was that the pairwise form was not the problem:
+the tower ablation had already shown those six scalars alone carry the head to
+r 0.511, so removing them removed a pathway of known value. Adding them back as
+a linear term alongside the pairwise energy recovers 0.151 of the 0.210, and the
+learned pose margin stays physically scaled at +0.865 pK. **The offset is
+therefore the default**, and `--no-physics-offset` reproduces the pairwise-only
+arm.
+
+The trade that remains is explicit. Against the pooled head, the physics head
+gives up 0.059 in r and gains a learned pose margin of +0.865 pK where the
+pooled head's is negative. Against the decoy hinge, which reaches a +32.9 pK
+margin for the same job, it gives up raw discrimination and gains a number on a
+physical scale: a 3 Å error costing about 1 pK is a quantity that means
+something, and 32.9 pK is not a binding energy.
+
 ### Splitting on the protein, not only the ligand
 
 Every arm above used a Bemis-Murcko scaffold split, which controls ligand

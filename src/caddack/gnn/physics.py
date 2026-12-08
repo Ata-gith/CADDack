@@ -26,13 +26,21 @@ pooled vector off the training manifold. A Lennard-Jones term decays to zero
 with distance and diverges only on clash, so the same experiment cannot produce
 a number that is not a binding energy.
 
-What this head deliberately does NOT see: the pooled ligand fingerprint or
-descriptor vector, and the precomputed Vina terms. Those are the routes to the
-answer that do not pass through a coordinate, and handing them to the mean would
-reintroduce exactly the failure this head exists to remove -- measured directly
-when a 1024-bit fingerprint tower dropped pose accuracy from ~0.67 to ~0.42 and
-cost 0.041 in r. They are available to the *variance* head, which is a different
-question, and to an explicit offset behind a flag.
+What this head never sees is the pooled ligand fingerprint or descriptor
+vector: that is the route to the answer which does not pass through a
+coordinate, and handing it to the mean reintroduces exactly the failure this
+head exists to remove -- measured directly when a 1024-bit fingerprint tower
+dropped pose accuracy from ~0.67 to ~0.42.
+
+The precomputed Vina terms are a different case, and measurement overruled the
+original design. Excluding them from the mean cost 0.210 in r (0.440 against the
+pooled head's 0.650), because the tower ablation had already shown those six
+scalars alone carry the head to 0.511 -- so excluding them removed a pathway of
+known value rather than a shortcut. Added back as a linear offset they recover
+0.151 of that, at 0.591, and the learned pose margin stays physically scaled at
++0.865 pK against the pairwise-only arm's +1.431. The offset is on by default
+for that reason; ``use_offset=False`` reproduces the pairwise-only mean, whose
+prediction is a pure function of coordinates.
 
 PIGNet's own ablation reports the same trade this project measured for the decoy
 hinge: the physics-informed form barely moves CASF-2016 scoring and ranking
