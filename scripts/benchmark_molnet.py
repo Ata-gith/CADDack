@@ -68,7 +68,7 @@ def download(data_dir: Path) -> None:
 
 
 def run(data_dir: Path, outdir: Path, epochs: int, model: str,
-        split: str = "random") -> list[dict]:
+        split: str = "random", seed: int = 42) -> list[dict]:
     results = []
     for name, (_url, smiles_col, target_col, task) in DATASETS.items():
         csv_path = data_dir / _fname(name)
@@ -101,7 +101,7 @@ def run(data_dir: Path, outdir: Path, epochs: int, model: str,
             num_layers=3,
             test_size=0.2,
             split=split,
-            seed=42,
+            seed=seed,
         )
         elapsed = time.perf_counter() - t0
         results.append({"dataset": name, "task": task, "n": len(clean),
@@ -122,6 +122,9 @@ def main():
                     help="download missing datasets before running")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--model", default="gine", choices=["gine", "gcn"])
+    ap.add_argument("--seed", type=int, default=42,
+                    help="split seed; vary it to see how much of a difference "
+                         "between splits is just the draw")
     ap.add_argument("--split", default="random", choices=["random", "scaffold"],
                     help="random matches the published leaderboards; scaffold "
                          "matches the standard this repo reports against")
@@ -136,7 +139,8 @@ def main():
         print("Downloading datasets ...")
         download(data_dir)
 
-    results = run(data_dir, outdir, args.epochs, args.model, args.split)
+    results = run(data_dir, outdir, args.epochs, args.model, args.split,
+                  args.seed)
 
     print("\n\n================ SUMMARY ================")
     print(f"{'Dataset':<10} {'Task':<15} {'N':>5} {'metric1':>18} {'metric2':>12} {'time':>7}")
