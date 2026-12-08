@@ -246,6 +246,20 @@ def _protein_pairs(examples, data_dir: Path, threshold: float):
     return pairs, sum(1 for s in sets if not s)
 
 
+def _scaffold_keys(examples):
+    """Per-index Bemis-Murcko scaffold key, or None where RDKit failed."""
+    from caddack.qsar import canonicalize_smiles
+    from caddack.qsar.split import murcko_scaffold
+
+    keys = []
+    for ex in examples:
+        try:
+            keys.append(murcko_scaffold(canonicalize_smiles(ex.ligand_smiles)))
+        except Exception:
+            keys.append(None)
+    return keys
+
+
 def _scaffold_pairs(examples):
     """Indices of example pairs sharing a Bemis-Murcko scaffold."""
     from caddack.qsar import canonicalize_smiles
@@ -284,20 +298,26 @@ def grouped_split(examples, data_dir: Path, mode: str, test_size: float,
     drawn on the easy split is not transferable to the hard one. Every arm
     measured in this project so far used ``scaffold``.
 
-    ``protein`` groups pockets at ``threshold`` Jaccard over lining residues;
-    ``both`` additionally merges groups that share a ligand scaffold, which is
-    the strictest of the three and the closest to a leak-proof benchmark.
+    ``protein`` groups pockets at ``threshold`` Jaccard over lining residues.
+    ``both`` takes that same protein-disjoint test set and then removes training
+    complexes whose ligand shares a scaffold with any test ligand, which is the
+    construction ``scripts/protein_split.py`` uses for the random forest, so the
+    two models' numbers are comparable.
+
+    It is *not* done by merging the two relations and clustering the union.
+    Single linkage over "shares a protein" plus "shares a scaffold" chains
+    through both: A shares a pocket with B, B shares a scaffold with C, and the
+    component grows until it swallows the set. Measured here, that produced 833
+    groups whose largest held 1,945 of 3,699 complexes -- 53%. The giant
+    component cannot fit in a 20% test target, so it lands wholly in train and
+    the test set is drawn from the leftover small groups, which are the atypical
+    complexes. That is a biased test set rather than a strict one, and the r it
+    reports is not comparable to anything.
     """
     import random
 
     n = len(examples)
-    pairs: list = []
-    missing = 0
-    if mode in ("protein", "both"):
-        p, missing = _protein_pairs(examples, data_dir, threshold)
-        pairs += p
-    if mode == "both":
-        pairs += _scaffold_pairs(examples)
+    pairs, missing = _protein_pairs(examples, data_dir, threshold)
     groups = _union_groups(n, pairs)
 
     by_group: dict = {}
@@ -328,10 +348,23 @@ def grouped_split(examples, data_dir: Path, mode: str, test_size: float,
             taken.add(k)
     train = [i for k in keys if k not in taken for i in by_group[k]]
     largest = max(len(v) for v in by_group.values())
-    print(f"  {mode} split: {len(by_group)} groups over {n} complexes "
+    dropped = 0
+    if mode == "both":
+        # Test set stays the protein-disjoint one; scaffold leakage comes out of
+        # train. Fewer training rows lower the score on their own, so a drop
+        # count is printed: protein_split.py runs a same-size random-drop
+        # control alongside, and the difference there is the leakage proper.
+        scaf = _scaffold_keys(examples)
+        test_scaf = {scaf[i] for i in test if scaf[i] is not None}
+        keep = [i for i in train if scaf[i] not in test_scaf]
+        dropped = len(train) - len(keep)
+        train = keep
+    print(f"  {mode} split: {len(by_group)} protein groups over {n} complexes "
           f"(largest {largest}, {missing} without a pocket file); "
           f"train={len(train)} test={len(test)} "
-          f"achieved={len(test) / max(n, 1):.3f}")
+          f"achieved={len(test) / max(n, 1):.3f}"
+          + (f"; {dropped} training complexes dropped for sharing a test scaffold"
+             if mode == "both" else ""))
     return sorted(train), sorted(test)
 
 
@@ -819,7 +852,13 @@ def main(argv=None) -> int:
             "fp_bits": args.fp_bits, "fp_hidden": args.fp_hidden,
             "deterministic_head": args.deterministic_head,
             "physics_head": args.physics_head,
-            "physics_offset": args.physics_offset}
+            "physics_offset": args.physics_offset,
+            # Not architecture, but they decide which complexes are in the
+            # training set, and this dict is what the resume guard compares. A
+            # checkpoint trained on one split must not be resumed for another:
+            # the weights would be fine and the data wrong, which is silent.
+            "split_mode": args.split_mode,
+            "split_seed": args.seed}
 
     def train_epochs(loader, n_epochs, label, n_for_kl, select_on_val):
         """Run ``n_epochs`` over ``loader``; return the best checkpoint path."""
