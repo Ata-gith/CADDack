@@ -72,6 +72,46 @@ cases where the model was most and least certain.
 The pocket is everything within 6 Å of the ligand, so the model never sees the
 wider protein.
 
+## Training and experiment scripts
+
+Everything in this file was produced by a script in `scripts/`, not by hand. The
+ones that train something:
+
+| Script | What it trains, and what it writes |
+|---|---|
+| `build_demo_model.py` | the similarity page's forest on ESOL → `docs/model.json` |
+| `train_affinity_rf.py` | the recommended affinity forest → `docs/affinity.json` |
+| `build_fusion_demo.py` | the Bayesian two-tower network, one run → `docs/fusion.json` |
+| `train_gnn.py` / `train_fusion.py` | the library entry points behind `caddack train-gnn` / `train-fusion` |
+| `train_pharmacophore_diffusion.py` | the conditional diffusion model over typed point sets |
+
+The ones that train *several* arms and report a comparison. Each skips an arm
+whose output JSON is already on disk, so a run is resumable and an arm measured
+earlier still counts:
+
+| Script | The question it answers |
+|---|---|
+| `split_comparison.py` | what the network scores when ligands, proteins, or both are held out |
+| `pretrain_general.py` | whether pretraining on the general set helps, with the pool filtered against the test set on ligands *and* proteins |
+| `protein_split.py` | the same splits for the forest, against a same-size random-drop control |
+| `pocket_groups.py` | where chance tops out on pocket-residue Jaccard, which is what makes the protein groups defensible |
+| `benchmark_molnet.py` | the 2D GNNs on MoleculeNet, under either split |
+| `dataset_size.py` | how much of the error is the amount of data |
+| `ensemble_fusion.py` / `ensemble_eval.py` | whether an ensemble of networks beats one |
+| `rho_stability.py` / `bayes_tower_rho.py` | how the Bayesian posterior width behaves |
+| `rf_spread_signal.py` | whether forest tree spread predicts its own error |
+| `benchmark_redocking.py` | re-docking success against crystal poses |
+| `pharmacophore_baselines.py` / `eval_pharmacophore.py` | the floor a pocket-to-ligand generator has to clear, and where the model sits |
+
+Arm outputs land under `runs/` by default and are not committed: they are a few
+hundred kB of predictions each and are cheaper to regenerate than to version.
+
+A comparison script reads its differences **within** a seed. Seed-to-seed noise on
+the network is 0.024 in Pearson *r*, which is larger than several of the effects
+measured here, so two single runs at different seeds cannot be subtracted and the
+scripts do not let a table imply otherwise — an arm that was not run prints as
+not run rather than as a blank.
+
 ## The two affinity models
 
 Both predict the same quantity from the same complexes on the same split. They
@@ -326,7 +366,9 @@ So: the caveat is real and accounts for about 0.03 in *r*, roughly 4% relative. 
 not overturn anything here — the scaffold split was already doing most of the
 work — but the shipped numbers are optimistic by about that much.
 
-Reproduce with `scripts/protein_split.py [threshold]`.
+Reproduce the forest arms with `scripts/protein_split.py [threshold]`, and the
+threshold itself with `scripts/pocket_groups.py --data-dir <dir>`, which samples
+random pocket pairs and reports where chance tops out before grouping anything.
 
 ### Baselines a pocket-to-ligand generator must clear
 
@@ -867,7 +909,7 @@ setup is 0.024 in *r*, which is the bar a difference has to clear:
 
 | split | Pearson *r* | MAE | training complexes |
 |---|---|---|---|
-| scaffold (as shipped) | 0.652 ± 0.003 | 1.137 ± 0.023 | 2,959 |
+| scaffold (as shipped) | 0.652 ± 0.003 | 1.137 ± 0.022 | 2,959 |
 | protein groups only | 0.583 ± 0.014 | 1.242 ± 0.023 | 2,959 |
 | both disjoint | 0.575 ± 0.014 | 1.287 ± 0.047 | 2,072 ± 7 |
 
@@ -897,6 +939,17 @@ This is not only about one number. Leak-aware benchmarks report that method
 rankings reverse between canonical and no-leak splits, the same prior helping
 in-distribution and hurting out of it. Results above were measured on the
 scaffold split and do not automatically transfer.
+
+Reproduce the network arms with
+
+```bash
+python scripts/split_comparison.py --data-dir /path/to/pdbbind --seeds 0 1
+```
+
+It trains one arm per split per seed, skips any arm whose output is already on
+disk, and prints the differences paired within each seed against the 0.024 seed
+noise. Nothing in it carries a stored result: an arm that has not been run is
+reported as not run.
 
 ## Scoring an uploaded pose
 

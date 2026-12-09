@@ -38,3 +38,7 @@ data/raw/molnet/
 fusion_demo_*.pt
 *_ckpt.pt
 *_best.pt
+
+# Experiment arm outputs from scripts/split_comparison.py and
+# scripts/pretrain_general.py (JSON bundles plus logs; regenerate, do not commit)
+runs/
