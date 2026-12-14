@@ -185,3 +185,67 @@ def test_demo_app_strips_salts():
     app = (Path(__file__).resolve().parents[1] / "docs" / "app.js").read_text()
     assert "stripSalts" in app
     assert "const parent = stripSalts(smiles)" in app
+
+
+# --- the walk itself, not just the arrays it reads ---------------------------
+# The structural tests above fix the layout; these fix what walking it produces.
+# docs/app.js treats each tree's child indices as LOCAL and adds the tree's base
+# offset. Reading them as global indices instead still runs, still terminates and
+# still returns a number -- it just returns the wrong one, with every tree
+# landing on the same leaf. Checked against the live page in headless Chromium:
+# these six agree with what it renders, to the 2 dp it shows.
+
+def _walk(forest, x):
+    """One prediction per tree, exactly as docs/app.js does it."""
+    feature = _decode(forest["feature"], np.int16)
+    threshold = _decode(forest["threshold"], np.float32)
+    left = _decode(forest["left"], np.int32)
+    right = _decode(forest["right"], np.int32)
+    value = _decode(forest["value"], np.float32)
+    out = []
+    for t in range(forest["n_trees"]):
+        base = forest["offsets"][t]
+        node = 0
+        while left[base + node] != -1:
+            node = (left[base + node]
+                    if x[feature[base + node]] <= threshold[base + node]
+                    else right[base + node])
+        out.append(float(value[base + node]))
+    return np.array(out)
+
+
+def _features(bundle, smiles: str) -> np.ndarray:
+    from caddack.qsar.descriptors import smiles_to_features, strip_salts
+
+    f = smiles_to_features(strip_salts(smiles), n_bits=bundle["n_bits"])
+    head = [float(f[n]) for n in bundle["feature_order"]]
+    bits = [float(f[f"ECFP4_{i}"]) for i in range(bundle["n_bits"])]
+    return np.array(head + bits, dtype=float)
+
+
+@pytest.mark.skipif(not rdkit_available, reason="rdkit required")
+@pytest.mark.parametrize("smiles,expected", [
+    ("CC(=O)Oc1ccccc1C(=O)O", -1.84),                    # aspirin
+    ("C[C@@H](N)C(=O)O", 0.63),                          # chiral
+    ("[Na+].[Cl-]", 0.71),                               # multi-fragment
+    ("CN1C=NC2=C1C(=O)N(C)C(=O)N2C", -1.20),             # in the training set
+    ("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", -9.30),           # saturating aliphatic
+    ("[CH-]1C=CC=C1.[CH-]1C=CC=C1.[Fe+2]", -1.45),       # organometallic
+])
+def test_the_shipped_forest_reproduces_what_the_page_renders(bundle, smiles, expected):
+    preds = _walk(bundle["forest"], _features(bundle, smiles))
+    assert round(float(preds.mean()), 2) == pytest.approx(expected, abs=0.01)
+
+
+@pytest.mark.skipif(not rdkit_available, reason="rdkit required")
+def test_the_trees_disagree_with_each_other(bundle):
+    """The spread across trees is the page's interval, so it cannot be zero.
+
+    A walker that misreads the index convention sends every tree to the same
+    leaf, which shows up here as an identical prediction from all 100 and an
+    interval of +-0.
+    """
+    preds = _walk(bundle["forest"], _features(bundle, "CC(=O)Oc1ccccc1C(=O)O"))
+    assert len(preds) == bundle["forest"]["n_trees"]
+    assert preds.std() > 0.05, "a forest whose trees all agree is not a forest"
+    assert len(set(preds.tolist())) > bundle["forest"]["n_trees"] // 4
