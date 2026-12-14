@@ -69,6 +69,7 @@ def test_pocket_size_is_not_a_feature():
     assert "n_ligand_atoms" in names
 
 
+@pytest.mark.skipif(not rdkit_available, reason="rdkit required")
 def test_a_pocket_shorter_than_the_feature_radius_warns():
     """The interaction features reach 8 A. A 6 A pocket empties the outer shells
     and silently mismatches how the model was trained."""
