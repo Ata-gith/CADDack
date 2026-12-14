@@ -455,3 +455,20 @@ def run(args):
                 if r.get("pIC50") is None:
                     r["pIC50"] = ""
                 w.writerow(r)
+
+    # The exit code has to agree with the ok flag already computed above.
+    # Returning None here meant a run that downloaded nothing at all still
+    # exited 0 and printed nothing, so `caddack fetch ... && caddack qsar-train
+    # ...` carried straight on to train against a file that was never written.
+    if not result["meta"]["ok"]:
+        errs = result["meta"]["errors"]
+        sys.stderr.write(f"fetch: {len(errs)} of "
+                         f"{len(chembl_ids) + len(args.uniprot) + len(args.pdb)} "
+                         f"requested item(s) failed\n")
+        for e in errs[:10]:
+            what = next((f"{k}={v}" for k, v in e.items() if k != "msg"), "item")
+            sys.stderr.write(f"  {what}: {e.get('msg')}\n")
+        if len(errs) > 10:
+            sys.stderr.write(f"  ... and {len(errs) - 10} more\n")
+        return 1
+    return 0

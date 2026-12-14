@@ -52,7 +52,10 @@ def _require_vina():
         from vina import Vina
     except Exception as exc:  # pragma: no cover - optional dependency path
         raise ImportError(
-            "AutoDock Vina is required for docking. Install with `pip install vina`."
+            "AutoDock Vina is required for docking. Install with "
+            "`conda install -c conda-forge vina` (a binary, which is why "
+            "environment.yml uses conda-forge) or `pip install vina`, which "
+            "builds from source and needs Boost and SWIG present."
         ) from exc
     return Vina
 
