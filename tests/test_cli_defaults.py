@@ -1,4 +1,10 @@
-"""--max-features must mean what scikit-learn meant by it, which differed by task.
+"""CLI defaults that silently changed what a reported number means.
+
+Both defects here share a shape: a default that looked harmless, was never
+tested, and moved a headline metric by more than any modelling change in this
+project. The first is --max-features; the second is the GNN subcommand's split.
+
+--max-features must mean what scikit-learn meant by it, which differed by task.
 
 scikit-learn dropped the "auto" keyword in 1.3 because it was ambiguous: for a
 RandomForestClassifier it meant sqrt(n_features), but for a RandomForestRegressor
@@ -77,3 +83,53 @@ def test_sqrt_actually_underfits_a_sparse_fingerprint_regression():
         return 1.0 - ((yte - p) ** 2).sum() / ((yte - yte.mean()) ** 2).sum()
 
     assert r2(_parse_max_features("auto", "regression")) > r2("sqrt") + 0.05
+
+
+# --- the GNN CLI must not quietly pick the flattering split ------------------
+# train_from_csv defaults to split="random" for backwards compatibility, and the
+# train-gnn subcommand did not pass the argument at all, so every CLI run used a
+# random split while the rest of the project reports against scaffold splits.
+# On ESOL at three epochs that is R2 +0.52 against -0.22 -- the choice decides
+# the sign, let alone the value.
+
+def _train_gnn_parser():
+    import argparse
+
+    from caddack.gnn.cli_train_gnn import add_cli
+
+    ap = argparse.ArgumentParser()
+    add_cli(ap.add_subparsers(dest="cmd"))
+    return ap
+
+
+def test_train_gnn_defaults_to_a_scaffold_split():
+    args = _train_gnn_parser().parse_args(["train-gnn", "--csv", "x.csv"])
+    assert args.split == "scaffold"
+
+
+def test_train_gnn_can_ask_for_a_random_split():
+    args = _train_gnn_parser().parse_args(
+        ["train-gnn", "--csv", "x.csv", "--split", "random"])
+    assert args.split == "random"
+
+
+def test_train_gnn_forwards_the_split_and_reports_it(monkeypatch, capsys):
+    """The split has to reach train_from_csv and come back out in the report."""
+    import json
+
+    from caddack.gnn import cli_train_gnn
+
+    seen = {}
+
+    def fake_train(**kw):
+        seen.update(kw)
+        return {"mae": 1.0, "r2": 0.5}
+
+    monkeypatch.setattr(cli_train_gnn, "train_from_csv", fake_train)
+    args = _train_gnn_parser().parse_args(
+        ["train-gnn", "--csv", "x.csv", "--split", "scaffold"])
+    args.func(args)
+
+    assert seen["split"] == "scaffold"
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["split"] == "scaffold"

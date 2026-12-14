@@ -18,6 +18,12 @@ def add_cli(subparsers):
     p.add_argument("--hidden-channels", type=int, default=128)
     p.add_argument("--num-layers", type=int, default=3)
     p.add_argument("--test-size", type=float, default=0.2)
+    p.add_argument("--split", choices=["scaffold", "random"], default="scaffold",
+                   help="How the test set is chosen. Scaffold holds out whole "
+                        "Bemis-Murcko scaffolds and is the standard the rest of "
+                        "this project reports against; random is what the "
+                        "published MoleculeNet leaderboards use and scores "
+                        "higher, so the two are not comparable.")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--positive-threshold", type=float, default=None,
                    help="For classification, binarise the target: "
@@ -40,7 +46,11 @@ def run(args):
         hidden_channels=args.hidden_channels,
         num_layers=args.num_layers,
         test_size=args.test_size,
+        split=args.split,
         seed=args.seed,
         positive_threshold=args.positive_threshold,
     )
-    print(json.dumps({"outdir": args.outdir, "metrics": metrics}, indent=2))
+    # The split travels with the metrics: the same model scores differently
+    # under each, so a number without one cannot be compared to anything.
+    print(json.dumps({"outdir": args.outdir, "split": args.split,
+                      "seed": args.seed, "metrics": metrics}, indent=2))
