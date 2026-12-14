@@ -330,9 +330,9 @@ function drawSplitComparison() {
        ${(N.metrics.n_train - NB.metrics.n_train).toLocaleString()} fewer complexes, since
        the training rows sharing a held-out scaffold have to go. Less data lowers a score
        on its own, so that row mixes the two effects; the forest, measured against a
-       same-size random-drop control over five splits, attributes about two thirds of its
-       own equivalent drop to the lost data and
-       &minus;0.031 &plusmn; 0.009 to the overlap. `
+       same-size random-drop control over five splits, attributes
+       &minus;0.047 &plusmn; 0.018 of its own equivalent drop to the overlap and the
+       rest to the lost data &mdash; the same figure at two clustering thresholds. `
     : "";
   $("splitVerdict").innerHTML =
     `Holding out new ${harder} is the harder of the first two tests here, by

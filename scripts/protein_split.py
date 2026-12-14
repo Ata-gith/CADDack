@@ -9,7 +9,12 @@ so the same pocket can sit on both sides. This measures how much that costs.
 Protein groups come from pocket-residue identity (see pocket_groups.py); the
 threshold is set where chance cannot reach: at 0.7 only 0.01% of random pairs
 link, at 0.5 only 0.39%. Both thresholds are reported in docs/README.md, and the
-conclusion is the same at each.
+leakage figure is the same at each: -0.047 in r.
+
+The residue index is deliberately uncapped. Skipping keys held by many pockets is
+faster, but a protein family larger than the cap has all of its own defining
+residues above it and its members are then never compared, which lost 195 of 1,975
+links at threshold 0.5 and understated the leakage by a third.
 
 The arm that matters is the last one. Enforcing disjointness removes training
 rows, and less data alone lowers the score, so a same-size random-drop control

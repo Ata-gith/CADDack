@@ -343,6 +343,16 @@ protein groups needing no external labels. (A first positive control was invalid
 the `*gs` PDB codes are not one protein family, the suffix is coincidental, so
 that run tested nothing.)
 
+**One correction, which moved the answer.** The clustering here originally
+skipped any residue key held by more than 60 pockets, as a speed measure: common
+residues generate most of the candidate pairs. That is not a safe shortcut. A
+protein family with more members than the cap has *every* one of its own defining
+residues above it, so its members were never compared to each other. At threshold
+0.5 the cap lost 195 of 1,975 links and split the largest family from 169 members
+into 127, which also made this script disagree with `build_fusion_demo.py`, which
+never applied a cap. The numbers below are from the uncapped clustering, and the
+two now agree at 1,724 groups with a largest of 169.
+
 **The measurement.** Enforcing disjointness also removes training rows, and less
 data alone lowers the score, so a same-size random-drop control runs alongside.
 Five splits, 1,137 features, threshold 0.5:
@@ -350,24 +360,27 @@ Five splits, 1,137 features, threshold 0.5:
 | split | Pearson *r* | MAE |
 |---|---|---|
 | scaffold (as shipped) | 0.704 ± 0.019 | 1.057 ± 0.024 |
-| protein groups only | 0.709 ± 0.022 | 1.120 ± 0.041 |
-| both disjoint | 0.665 ± 0.029 | 1.188 ± 0.047 |
-| control: same training size, random drop | 0.696 ± 0.024 | 1.148 ± 0.042 |
+| protein groups only | 0.658 ± 0.047 | 1.156 ± 0.064 |
+| both disjoint | 0.598 ± 0.062 | 1.241 ± 0.074 |
+| control: same training size, random drop | 0.645 ± 0.045 | 1.176 ± 0.058 |
 
-**Leakage, net of the data it costs to remove: −0.031 ± 0.009 in *r*, *p* =
-0.001.** At threshold 0.7 it is −0.035 ± 0.014, *p* = 0.005 — the same answer
-from an independent threshold.
+**Leakage, net of the data it costs to remove: −0.047 ± 0.018 in *r*, *p* =
+0.005.** At threshold 0.7 it is −0.047 ± 0.031, *p* = 0.028 — the same figure to
+three decimals from an independent threshold, which is the part to trust.
 
-Two observations. A protein split *on its own* scores **higher** than the
-scaffold split (+0.035, *p* = 0.039), because it leaves ligand scaffolds
-uncontrolled and test ligands can be close analogues of training ones: it is a
-weaker test, not a stricter one. And the headline drop from scaffold to
-both-disjoint, −0.039, is mostly the lost training data; only −0.031 of it is
-leakage.
+What does *not* survive the correction is the previous claim that a protein split
+on its own scores **higher** than a scaffold split. Under the capped clustering it
+did, by +0.035 at *p* = 0.039. Uncapped it goes the other way at threshold 0.5
+(−0.046, *p* = 0.097) and keeps the old direction at 0.7 (+0.034, *p* = 0.180),
+and neither reaches significance over five splits. The protein-only arm is
+therefore not reliably a weaker test or a stricter one; it is dominated by which
+groups the draw happens to hold out, and the only stable reading here is the
+leakage figure, which is measured against its own control.
 
-So: the caveat is real and accounts for about 0.03 in *r*, roughly 4% relative. It does
-not overturn anything here — the scaffold split was already doing most of the
-work — but the shipped numbers are optimistic by about that much.
+So: the caveat is real and accounts for about 0.047 in *r*, roughly 7% relative.
+It does not overturn anything here — the scaffold split was already doing most of
+the work — but the shipped numbers are optimistic by about that much, which is
+half again what this section reported before the clustering was fixed.
 
 Reproduce the forest arms with `scripts/protein_split.py [threshold]`, and the
 threshold itself with `scripts/pocket_groups.py --data-dir <dir>`, which samples
@@ -921,22 +934,33 @@ the both-disjoint split **−0.077 ± 0.011**. Both clear the noise bar; with tw
 seeds the interval around them is wide, so read them as the size of an effect
 rather than a precise one.
 
-The contrast with the forest is the result here. On the protein-only arm the
-forest does not drop at all (+0.004, *p* = 0.821) while the network loses 0.069.
-Holding out the ligand's chemistry and holding out the protein are different
-tests, and the two models are not equally exposed to them: the forest's features
-describe the interface as atom pairs, which transfer to a pocket it has not seen,
-whereas the network also has a route to recognising the pocket itself. Removing
-that route is what the 0.069 measures.
+**A contrast reported here previously does not hold.** This section used to say
+that the forest was untouched by a protein split (+0.004, *p* = 0.821) while the
+network lost 0.069, and read that as the network leaning on protein identity in a
+way the forest does not. That comparison was between two different clusterings:
+the forest's arms came from `protein_split.py`, which capped the residue index and
+so under-linked large families, while the network's came from
+`build_fusion_demo.py`, which never capped. With both uncapped the forest also
+moves on the protein-only arm — −0.046 at threshold 0.5, +0.034 at 0.7, neither
+significant — so the clean asymmetry was partly an artefact of comparing unlike
+groupings, and the mechanism it was used to argue for is not established by these
+numbers.
 
-The forest stays ahead on every arm, and the stricter the split the further
-ahead: 0.052 in *r* on the scaffold arm, 0.090 on both-disjoint. That comparison
-is approximate — the two models were split by different code on different seed
-counts, so the arms are not the same held-out sets — but the direction is
-consistent across all three. The network's both-disjoint row also trains on about
-2,072 complexes rather than 2,959, so part of its drop is the missing data; the
-forest's same-size control attributes roughly two thirds of the equivalent drop
-to exactly that.
+What can still be said: the network's own protein-arm drop of −0.069 ± 0.017 is
+paired within seed against its own scaffold arm, on one clustering, so it stands
+on its own. The forest's leakage against its same-size control, −0.047 ± 0.018 at
+both thresholds, likewise stands on its own. Both models lose accuracy when
+proteins are held out. Whether the network loses *more* is not resolved by two
+seeds against five on differently drawn test sets, and nothing here should be read
+as settling it.
+
+The forest stays ahead on every arm: 0.052 in *r* on the scaffold arm, 0.023 on
+both-disjoint. Those are approximate — the two models were split by different code
+on different seed counts, so the arms are not the same held-out sets. The
+network's both-disjoint row also trains on about 2,072 complexes rather than
+2,959, so part of its drop is the missing data; the forest's same-size control
+attributes rather less than half of its own equivalent drop to that
+(−0.106 total, −0.047 net of the control).
 
 This is not only about one number. Leak-aware benchmarks report that method
 rankings reverse between canonical and no-leak splits, the same prior helping

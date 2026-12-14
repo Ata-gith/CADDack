@@ -374,7 +374,7 @@ def _filter_pretrain_pool(general_ex, test_ex, data_dir: Path, threshold: float)
     Drops a complex if its ligand shares a Bemis-Murcko scaffold with any test
     ligand, or if its pocket matches any test pocket above ``threshold``
     Jaccard. Both filters are needed: the scaffold split controls ligands only,
-    and protein-level overlap separately accounts for about 0.03 in r.
+    and protein-level overlap separately accounts for about 0.047 in r.
     """
     from caddack.qsar import canonicalize_smiles
     from caddack.qsar.split import murcko_scaffold

@@ -33,9 +33,10 @@ src/caddack/
 - **Structurally novel test sets.** Splits hold out whole Bemis–Murcko scaffolds, so
   test molecules are not close analogues of training ones. For protein-ligand affinity
   that controls ligand novelty alone, so protein overlap is measured separately by
-  clustering pockets on residue identity and holding out whole clusters. It costs the
-  forest 0.031 ± 0.009 in *r* and the network 0.069 ± 0.017
-  ([details](docs/README.md#splitting-on-the-protein-not-only-the-ligand)).
+  clustering pockets on residue identity and holding out whole clusters. Measured
+  against a same-size random-drop control, it costs the forest 0.047 ± 0.018 in *r*,
+  the same figure at two independent clustering thresholds
+  ([details](docs/README.md#protein-level-leakage-measured)).
 - **Uncertainty validated against error.** Every prediction carries an interval, and the
   intervals are checked rather than assumed. The recommended model uses the spread across
   forest trees, which does track error (Spearman +0.21). A Bayesian two-tower variant
