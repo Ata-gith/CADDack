@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _fusion_arms import read_metrics, report, run_arm   # noqa: E402
+from _fusion_arms import read_metrics, report, run_arm  # noqa: E402
 
 MODES = ["scaffold", "protein", "both"]
 

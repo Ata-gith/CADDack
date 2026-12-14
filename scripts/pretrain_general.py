@@ -42,7 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from _fusion_arms import read_metrics, report, run_arm   # noqa: E402
+from _fusion_arms import read_metrics, report, run_arm  # noqa: E402
 
 
 def warm_vina_cache(data_dir: Path, seeds: list[int], test_size: float,
@@ -52,10 +52,10 @@ def warm_vina_cache(data_dir: Path, seeds: list[int], test_size: float,
     Uses ``build_fusion_demo``'s own pool filter and term function, so the cache
     written here is exactly the one a run would have built for itself.
     """
-    from build_fusion_demo import (CACHE_NAME, _filter_pretrain_pool,
-                                   complex_vina_terms)
-    from caddack.qsar.split import scaffold_split
     import pandas as pd
+    from build_fusion_demo import CACHE_NAME, _filter_pretrain_pool, complex_vina_terms
+
+    from caddack.qsar.split import scaffold_split
 
     with open(data_dir / CACHE_NAME, "rb") as fh:
         allex = pickle.load(fh)

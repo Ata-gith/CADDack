@@ -132,7 +132,6 @@ class Denoiser:
     def build(n_families: int = 6, hidden: int = 128, layers: int = 4,
               cutoff: float = 8.0, n_rbf: int = 16, time_dim: int = 64):
         torch, nn = _require_torch()
-        in_dim = 3 + n_families
 
         class _Denoiser(nn.Module):
             def __init__(self):

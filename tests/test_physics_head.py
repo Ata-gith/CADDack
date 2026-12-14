@@ -15,8 +15,8 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_geometric")
 
-from caddack.gnn.physics import PhysicsEnergyHead  # noqa: E402
 from caddack.gnn.models import FusionAffinityNet  # noqa: E402
+from caddack.gnn.physics import PhysicsEnergyHead  # noqa: E402
 
 H = 16
 
