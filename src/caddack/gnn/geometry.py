@@ -299,10 +299,22 @@ def load_complex_dataset(
     """Load a PDBbind-style dataset from an index CSV and a root directory.
 
     Expected layout (adjustable via column args):
-        root/<pdb_id>/<pdb_id>_protein.pdb
+        root/<pdb_id>/<pdb_id>_protein.pdb   (or _pocket.pdb, see below)
         root/<pdb_id>/<pdb_id>_ligand<ligand_suffix>
 
-    Rows that fail to parse (missing files, bad geometry) are silently skipped.
+    PDBbind distributes a `_pocket.pdb` alongside the full `_protein.pdb`, and
+    some copies carry only the pocket -- including the one the rest of this
+    project is built on, where `build_fusion_demo.py` and `protein_split.py`
+    both read `_pocket.pdb`. Requiring the full protein meant this loader found
+    nothing at all on such a tree, so it now falls back to the pocket file. The
+    cutoff is then applied to an already-truncated pocket, which narrows it
+    slightly rather than changing what it means.
+
+    The ligand suffix is likewise tried as given and then as `.mol2`, which is
+    what PDBbind ships; `.sdf` is kept as the default for callers that converted.
+
+    Rows that fail to parse are skipped, and the reasons are counted and
+    reported rather than left for the caller to infer from an empty list.
     """
     try:
         import pandas as pd
@@ -314,11 +326,31 @@ def load_complex_dataset(
     examples: list[ComplexExample] = []
     skipped = 0
 
+    reasons: dict[str, int] = {}
+
+    def _first_existing(cands: list[Path]) -> Path | None:
+        for c in cands:
+            if c.exists():
+                return c
+        return None
+
     for _, row in df.iterrows():
         pdb_id = str(row[pdb_col])
         affinity = float(row[affinity_col])
-        pdb_file = root / pdb_id / f"{pdb_id}_protein.pdb"
-        lig_file = root / pdb_id / f"{pdb_id}_ligand{ligand_suffix}"
+        d = root / pdb_id
+        pdb_file = _first_existing([d / f"{pdb_id}_protein.pdb",
+                                    d / f"{pdb_id}_pocket.pdb"])
+        suffixes = [ligand_suffix] + [s for s in (".mol2", ".sdf")
+                                      if s != ligand_suffix]
+        lig_file = _first_existing([d / f"{pdb_id}_ligand{s}" for s in suffixes])
+
+        if pdb_file is None or lig_file is None:
+            missing = "receptor" if pdb_file is None else "ligand"
+            if lig_file is None and pdb_file is None:
+                missing = "directory"
+            reasons[f"no {missing} file"] = reasons.get(f"no {missing} file", 0) + 1
+            skipped += 1
+            continue
 
         ex = load_complex(pdb_file, lig_file, affinity=affinity, pdb_id=pdb_id, cutoff=cutoff)
         if ex is not None:
@@ -326,12 +358,15 @@ def load_complex_dataset(
                 ex.ligand_smiles = str(row[smiles_col])
             examples.append(ex)
         else:
+            reasons["unparseable geometry"] = reasons.get("unparseable geometry", 0) + 1
             skipped += 1
 
     if skipped:
+        detail = ", ".join(f"{n} with {why}" for why, n in sorted(reasons.items()))
         warnings.warn(
             f"load_complex_dataset skipped {skipped} of {len(df)} complexes "
-            f"due to missing/invalid geometry or ligand files.",
+            f"({detail}). Expected root/<pdb_id>/<pdb_id>_protein.pdb or "
+            f"_pocket.pdb and <pdb_id>_ligand{ligand_suffix}.",
             stacklevel=2,
         )
 

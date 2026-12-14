@@ -302,7 +302,16 @@ def train_fusion_from_complexes(
     from caddack.gnn.models import FusionAffinityNet
 
     if len(complexes) < 4:
-        raise ValueError("Need at least 4 valid complexes to train.")
+        # Reached with len 0 whenever the dataset layout does not match what the
+        # loader expects, and a bare count sends the reader looking at the model
+        # rather than at the paths, which is where the problem always is.
+        raise ValueError(
+            f"Need at least 4 valid complexes to train, got {len(complexes)}. "
+            "If the index CSV had rows, the loader found no usable files for "
+            "them: check that each lives at root/<pdb_id>/ with a receptor "
+            "(<pdb_id>_protein.pdb or _pocket.pdb) and a ligand "
+            "(<pdb_id>_ligand.mol2 or .sdf), and see the warning above for the "
+            "breakdown.")
 
     # --- Build datasets ---
     valid = [ex for ex in complexes if ex.ligand_smiles is not None]
