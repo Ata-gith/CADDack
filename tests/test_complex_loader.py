@@ -7,6 +7,7 @@ build_fusion_demo.py and protein_split.py read. Every row was skipped, and the
 only symptom was "Need at least 4 valid complexes to train", which points at the
 data volume rather than at the paths.
 """
+import importlib.util
 import warnings
 
 import pytest
@@ -17,6 +18,12 @@ pytest.importorskip("numpy")
 import pandas as pd  # noqa: E402
 
 from caddack.gnn.geometry import load_complex_dataset  # noqa: E402
+
+# Parsing a ligand file needs RDKit, so the cases that get as far as one skip
+# without it. The two that do not -- a missing ligand, and an empty complex list
+# -- still run, which is what keeps the reporting fixes covered either way.
+rdkit_available = importlib.util.find_spec("rdkit") is not None
+needs_rdkit = pytest.mark.skipif(not rdkit_available, reason="rdkit required")
 
 # A ligand of three atoms and a receptor residue a few angstrom away, so the
 # pocket cutoff keeps something.
@@ -55,6 +62,7 @@ def _make_tree(tmp_path, pdb_name: str, lig_name: str):
     return csv
 
 
+@needs_rdkit
 def test_a_pocket_only_tree_loads(tmp_path):
     """The layout that previously yielded zero complexes."""
     csv = _make_tree(tmp_path, "1abc_pocket.pdb", "1abc_ligand.mol2")
@@ -66,6 +74,7 @@ def test_a_pocket_only_tree_loads(tmp_path):
     assert out[0].ligand_smiles == "CCO"
 
 
+@needs_rdkit
 def test_a_full_protein_tree_still_loads(tmp_path):
     """The fallback must not displace the documented primary layout."""
     csv = _make_tree(tmp_path, "1abc_protein.pdb", "1abc_ligand.mol2")
@@ -75,6 +84,7 @@ def test_a_full_protein_tree_still_loads(tmp_path):
     assert len(out) == 1
 
 
+@needs_rdkit
 def test_a_mol2_ligand_loads_under_the_sdf_default(tmp_path):
     """ligand_suffix defaults to .sdf; PDBbind ships .mol2."""
     csv = _make_tree(tmp_path, "1abc_pocket.pdb", "1abc_ligand.mol2")
