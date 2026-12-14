@@ -1,8 +1,8 @@
 # CADDack
 
 A computational drug-design toolkit: fetch molecules, featurise them, train models
-that predict binding affinity, and generate docked poses — with honest uncertainty
-and honest evaluation throughout.
+that predict binding affinity, and generate docked poses. Every metric below names
+the split that produced it and carries a spread across repeats.
 
 **[→ Try the live demos](https://ata-gith.github.io/CADDack/)** — two pages, no install:
 
@@ -11,9 +11,9 @@ and honest evaluation throughout.
   estimate. Fingerprinting and search run in your browser.
 - **[Binding affinity](https://ata-gith.github.io/CADDack/fusion.html)** — held-out
   predictions from the recommended model, a random forest on interaction features, with
-  the Bayesian two-tower network shown alongside it as an uncertainty experiment that
-  does not beat it. The page also checks whether each model's reported uncertainty
-  tracks its errors: the forest's tree spread does, the network's does not.
+  the Bayesian two-tower network alongside it as an uncertainty experiment that does not
+  beat it. The page also tests whether each model's reported uncertainty tracks its
+  errors: the forest's tree spread does, the network's does not.
 
 ---
 
@@ -28,24 +28,24 @@ src/caddack/
 └── fetch/     ChEMBL / UniProt / RCSB downloads
 ```
 
-Four things it tries to do properly:
+## Evaluation practices
 
-- **Honest splits.** Train/test splits hold out whole Bemis–Murcko scaffolds, so test
-  molecules are structurally novel rather than cousins of the training set. For
-  protein-ligand affinity that controls ligand novelty only, so the protein overlap is
-  measured separately, by clustering pockets on residue identity and holding out whole
-  clusters: it costs the forest 0.031 ± 0.009 in *r* and the network 0.069 ± 0.017
+- **Structurally novel test sets.** Splits hold out whole Bemis–Murcko scaffolds, so
+  test molecules are not close analogues of training ones. For protein-ligand affinity
+  that controls ligand novelty alone, so protein overlap is measured separately by
+  clustering pockets on residue identity and holding out whole clusters. It costs the
+  forest 0.031 ± 0.009 in *r* and the network 0.069 ± 0.017
   ([details](docs/README.md#splitting-on-the-protein-not-only-the-ligand)).
-- **Honest uncertainty.** Every prediction carries an interval, and the intervals are
-  checked against the errors rather than assumed. The recommended model uses the spread
-  across forest trees, which does track error (Spearman +0.21). A Bayesian two-tower
-  variant separating *epistemic* from *aleatoric* uncertainty is kept in `caddack.gnn`
-  as an experiment: its epistemic term is 0.07% of predictive variance and correlates
-  -0.08 with error, so it is reported as a negative result, not a feature.
-- **Honest scope.** An applicability domain flags predictions on chemistry the model
-  never saw, instead of extrapolating confidently.
-- **Honest reporting.** Metrics come from repeated splits with a standard deviation,
-  and every number records which split produced it.
+- **Uncertainty validated against error.** Every prediction carries an interval, and the
+  intervals are checked rather than assumed. The recommended model uses the spread across
+  forest trees, which does track error (Spearman +0.21). A Bayesian two-tower variant
+  separating *epistemic* from *aleatoric* uncertainty is kept in `caddack.gnn` as an
+  experiment: its epistemic term is 0.07% of predictive variance and correlates −0.08
+  with error, so it is reported as a negative result rather than a feature.
+- **Applicability domain.** Predictions on chemistry outside the training distribution
+  are flagged instead of extrapolated.
+- **Repeated splits.** Metrics come from several splits with a standard deviation, and
+  each number records which split produced it.
 
 ## Install
 
@@ -60,7 +60,7 @@ as binaries, which avoids building Vina from source. Pinned versions in
 `requirements.lock`.
 
 Optional dependencies are lazy: every module imports without them and raises a clear
-install hint only when you actually call something that needs them.
+install hint only when you call something that needs them.
 
 ## Quickstart
 
@@ -84,7 +84,7 @@ ad.in_domain(query_fingerprints)      # False => don't trust the prediction
 Run `caddack --help` for all subcommands: `fetch`, `qsar-descriptors`, `qsar-train`,
 `train-gnn`, `train-fusion`, `dock`.
 
-## How well does it work?
+## Results
 
 **Solubility (ESOL, 1,128 molecules, scaffold split)** — the live demo's model:
 
@@ -102,21 +102,21 @@ splits, mean ± sd:
 | Bayesian two-tower network, towers only | 1.238 ± 0.086 | 0.306 ± 0.083 | 0.602 ± 0.038 |
 | *predict the mean* | 1.587 | 0.00 | — |
 
-The random forest is what `caddack.affinity` ships. The network came first and is
-still in `caddack.gnn`, but it loses on every metric and keeps losing when given
-the same features, so it is no longer the recommended path. Most of the forest's
-advantage comes from features describing atom **pairs** across the interface —
-Vina's interaction terms plus contact counts binned by element pair and distance —
-rather than from anything about the model class.
+The random forest is what `caddack.affinity` ships. The network came first and remains
+in `caddack.gnn`, but it trails on every metric and continues to trail when given the
+same features, so it is not the recommended path. Most of the forest's advantage comes
+from features describing atom **pairs** across the interface — Vina's interaction terms
+plus contact counts binned by element pair and distance — rather than from the model
+class.
 
-Uncertainty estimates are close to calibrated (ideal is 68% / 95%). For context, on
-CASF-style core holdouts classical scoring functions reach Pearson *r* ≈ 0.57–0.61 and
-tuned deep models 0.78–0.86; this sits between them, which is a fair reflection of an
-untuned model with a deliberately simple feature set. That comparison is rough — ours
-uses a different core set — and those benchmarks are
+Interval coverage is close to nominal (68% / 95%). For context, on CASF-style core
+holdouts classical scoring functions reach Pearson *r* ≈ 0.57–0.61 and tuned deep models
+0.78–0.86; this sits between them, which is a fair reflection of an untuned model with a
+deliberately simple feature set. That comparison is approximate — the core set differs —
+and those benchmarks are
 [known to overlap with PDBbind training data](https://www.nature.com/articles/s42256-025-01124-5),
-so published figures and ours alike deserve a sceptical read. The scaffold row is the
-one to judge it by.
+so published figures and these alike should be read with that caveat. The scaffold-split
+row is the one to judge this by.
 
 **Re-docking (30 PDBbind complexes)** — fraction reproducing the crystal pose below 2 Å:
 
@@ -125,13 +125,14 @@ one to judge it by.
 | re-embedded ligand, `exhaustiveness=8` | 43% | 70% |
 | **crystal conformer, `exhaustiveness=32`** | **60%** | **90%** |
 
-The gap between those rows is mostly a lesson: Vina samples torsions but keeps ring
-conformations fixed, so starting from a re-embedded conformer costs real accuracy.
+The gap between those rows is a sampling limitation rather than a scoring one: Vina
+samples torsions but holds ring conformations fixed, so starting from a re-embedded
+conformer costs real accuracy. Thirty complexes is an internal re-docking check, not a
+CASF-2016 core-set evaluation, which uses 285.
 
-**2D GNNs on MoleculeNet.** Both splits are reported because they are not
-comparable: the published leaderboards use a random split, and the standard
-elsewhere in this repo is scaffold splitting. GINE, 40 epochs, three seeds per
-cell, mean ± sd:
+**2D GNNs on MoleculeNet.** Both splits are reported because they are not comparable:
+the published leaderboards use a random split, and the standard elsewhere in this repo
+is scaffold splitting. GINE, 40 epochs, three seeds per cell, mean ± sd:
 
 | dataset | metric | random split | scaffold split |
 |---|---|---|---|
@@ -140,22 +141,19 @@ cell, mean ± sd:
 | BBBP (2,050) | AUC | 0.820 ± 0.021 | 0.817 ± 0.020 |
 | BACE (1,513) | AUC | 0.741 ± 0.034 | 0.715 ± 0.013 |
 
-The cost of an honest split falls almost entirely on the regression sets. ESOL
-loses 0.205 in R² and FreeSolv loses 0.362, ending at 0.033 — no usable
-predictive power on 642 molecules once its scaffolds are held out. The two
-classification sets barely move, −0.003 and −0.026, both inside or near one
-standard deviation, so for BBBP and BACE the choice of split is not what decides
-the number.
+The cost of scaffold splitting falls almost entirely on the regression sets. ESOL loses
+0.205 in R² and FreeSolv loses 0.362, ending at 0.033 — no usable predictive power on
+642 molecules once its scaffolds are held out. The two classification sets barely move,
+−0.003 and −0.026, both inside or near one standard deviation, so for BBBP and BACE the
+choice of split is not what decides the number.
 
-**The 2D GNN is not the strongest model here.** On a matched scaffold split of
-the same dataset, GINE reaches R² 0.582 ± 0.126 on ESOL against the classical
-descriptor model's **0.78**. The classical QSAR model is the result to judge this
-repo by, and it is the one the live demo ships.
+**The 2D GNN is not the strongest model here.** On a matched scaffold split of the same
+dataset, GINE reaches R² 0.582 ± 0.126 on ESOL against the classical descriptor model's
+**0.78**. The classical QSAR model is the result to judge this repo by, and it is the one
+the live demo ships.
 
-Reproduce with `scripts/benchmark_molnet.py --split scaffold --seed N` (or
-`--split random`).
-
-Reproduce any of these with the scripts in `scripts/`.
+Every number above comes from a script in `scripts/`; see
+[the inventory](docs/README.md#training-and-experiment-scripts) for which produces which.
 
 ## Tests
 
@@ -169,10 +167,10 @@ checked rather than the working tree.
 
 ## Further reading
 
-- **[`docs/README.md`](docs/README.md)** — how the browser demo works, and why feature
+- **[`docs/README.md`](docs/README.md)** — how the browser demos work, and why feature
   parity between Python and RDKit.js is load-bearing.
 - **[`docs/elbo_math.pdf`](docs/elbo_math.pdf)** — the ELBO objective end to end: what
-  enters it and how it's minimised.
+  enters it and how it is minimised.
 - **[`docs/caddack_gnn_math.pdf`](docs/caddack_gnn_math.pdf)** — full layer mathematics
   for both towers.
 - **[`docs/autodock_tutorial.pdf`](docs/autodock_tutorial.pdf)** — a practical docking

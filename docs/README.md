@@ -1005,7 +1005,7 @@ featurisation silently.
 
 ## Forest export format
 
-The demo's point is an honest uncertainty estimate, and the spread across trees
+The demo needs a per-prediction uncertainty estimate, and the spread across trees
 is one. ONNX Runtime Web returns only the ensemble mean and costs ~10 MB of
 runtime to do it; walking the trees in JavaScript is about fifteen lines and
 gives per-tree predictions for free.

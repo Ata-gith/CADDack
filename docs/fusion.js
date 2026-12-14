@@ -12,7 +12,7 @@
 
    Neither model runs in the browser. The forest could -- it is a tree ensemble,
    like the one on the similarity page -- but the predictions shown here are the
-   held-out ones, which is the honest thing to display.
+   held-out ones, which is what a reported accuracy has to be measured on.
    --------------------------------------------------------------------------- */
 
 let F = null;          // forest bundle
@@ -336,9 +336,9 @@ function drawSplitComparison() {
     : "";
   $("splitVerdict").innerHTML =
     `Holding out new ${harder} is the harder of the first two tests here, by
-     ${Math.abs(d).toFixed(3)} in <i>r</i>. ${bothLine}No column is the honest one
-     with the others optimistic: they answer different questions, and a feature
-     helps on the axis it covers. A 1024-bit ligand fingerprint added to this
+     ${Math.abs(d).toFixed(3)} in <i>r</i>. ${bothLine}One column is not the
+     true number with the others inflated: they answer different questions, and a
+     feature helps on the axis it covers. A 1024-bit ligand fingerprint added to this
      model cost 0.035 in <i>r</i> against new scaffolds and gained 0.061 against
      new proteins &mdash; the same change, opposite signs. Published scorers lose
      0.10 to 0.20 in <i>r</i> moving to fully leak-controlled splits, and the
