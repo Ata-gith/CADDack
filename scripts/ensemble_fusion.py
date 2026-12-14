@@ -12,7 +12,7 @@ computed over bagged members rather than weight samples, reaches +0.207 and is
 what the shipped uncertainty panel describes. A deep ensemble is the network's
 version of tree spread, so if disagreement between independently initialised
 networks tracks error, the network gets a usable uncertainty estimate for the
-first time — and if it does not, that is worth knowing before anything is
+first time — and if it does not, that needs establishing before anything is
 built on top of it.
 
 Works off the exported predictions rather than the checkpoints deliberately:

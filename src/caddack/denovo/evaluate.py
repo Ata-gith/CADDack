@@ -59,7 +59,7 @@ def chamfer(pred: Pharmacophore, true: Pharmacophore) -> float:
     """Mean nearest-neighbour distance both ways, ignoring type.
 
     Type-blind on purpose: it answers whether the proposed cloud has the right
-    shape and place at all, which is worth separating from whether the points are
+    shape and place at all, which is separable from whether the points are
     labelled correctly.
     """
     if len(pred) == 0 or len(true) == 0:

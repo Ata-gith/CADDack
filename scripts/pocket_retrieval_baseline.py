@@ -19,6 +19,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from caddack.qsar import parse_smiles
 from caddack.qsar.descriptors import mol_to_ecfp_array
 
+# These scripts take positional arguments rather than flags, so `--help` used to
+# be read as a value: a path to open or a float to parse, which failed with a
+# traceback instead of usage. The docstring above is the usage.
+if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__)
+    raise SystemExit(0)
+
+
 ROOT = Path("/home/user/pdbbind/v2015")
 THRESH = 0.5
 

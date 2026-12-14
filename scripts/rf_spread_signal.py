@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Does the forest's tree spread rank its own errors, across scaffold splits?
+r"""Whether the forest's tree spread ranks its own errors, across scaffold splits.
 
 The network's Bayesian epistemic term is negative on every seed (see
 docs/README.md, "Sampling the encoders"). The forest has an uncertainty
@@ -25,6 +25,14 @@ from caddack.qsar import parse_smiles
 from caddack.qsar.applicability import SimilarityAD
 from caddack.qsar.descriptors import mol_to_ecfp_array
 from caddack.qsar.split import scaffold_split
+
+# These scripts take positional arguments rather than flags, so `--help` used to
+# be read as a value: a path to open or a float to parse, which failed with a
+# traceback instead of usage. The docstring above is the usage.
+if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__)
+    raise SystemExit(0)
+
 
 CACHE = sys.argv[1] if len(sys.argv) > 1 else "affinity_features_refined_raw.npz"
 blob = np.load(CACHE, allow_pickle=True)

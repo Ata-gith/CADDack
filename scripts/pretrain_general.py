@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does pretraining on PDBbind's general set help the fusion network?
+"""Whether pretraining on PDBbind's general set helps the fusion network.
 
     python scripts/pretrain_general.py --data-dir /path/to/pdbbind [--seeds 0 1]
 
@@ -28,7 +28,7 @@ before:
 ``--pretrain-epochs`` defaults to a matched gradient budget rather than a tuned
 number: 6 epochs over a ~5,959-complex pool is about 35,750 complex-updates,
 against the 35,508 the 12-epoch fine-tune does over 2,959. A null result at this
-budget is a null result at this budget, which is worth stating as such.
+budget is a null result at this budget, and is reported as such.
 """
 from __future__ import annotations
 

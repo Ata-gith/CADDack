@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Is the fusion page's signal comparison stable, or an artefact of one MC pass?
+"""Whether the fusion page's signal comparison survives repeated MC passes.
 
 ``docs/fusion.html`` ranks several uncertainty signals by how well each predicts
 the model's errors. Those correlations come from one Monte Carlo pass, and

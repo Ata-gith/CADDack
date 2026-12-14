@@ -145,10 +145,13 @@ complexes and the noise in the labels, not by which of the two architectures is
 used.
 
 What each one cannot do is the sharper distinction. The forest cannot rank poses.
-The network's uncertainty is almost entirely the learned noise term: its
-epistemic component is 0.07% of predictive variance and correlates -0.08 with
-absolute error, so the forest is the model to ask for a confidence estimate and
-the network is the model to ask about geometry.
+The network's uncertainty is almost entirely the learned noise term: measured on
+the shipped bundle, its epistemic component is 2.7% of predictive variance (median
+1.8% per complex) and correlates -0.072 with absolute error, so the forest is the
+model to ask for a confidence estimate and the network is the model to ask about
+geometry. The figure of 0.07% reported here previously was measured before Monte
+Carlo dropout was switched on, with only the head's weights varying; the fix is
+described below, and it raised the epistemic share without making it informative.
 
 ## Two fixes to the affinity model, and what they changed
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Does holding out whole PROTEINS, not just scaffolds, change the result?
+"""Holding out whole PROTEINS, not just scaffolds.
 
     python scripts/protein_split.py [jaccard-threshold]   # default 0.7
 
 
 The page has always said scaffold splitting separates ligands but not proteins,
-so the same pocket can sit on both sides. This measures what that is worth.
+so the same pocket can sit on both sides. This measures how much that costs.
 Protein groups come from pocket-residue identity (see pocket_groups.py); the
 threshold is set where chance cannot reach: at 0.7 only 0.01% of random pairs
 link, at 0.5 only 0.39%. Both thresholds are reported in docs/README.md, and the
@@ -28,6 +28,14 @@ from sklearn.ensemble import RandomForestRegressor
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from caddack.qsar import canonicalize_smiles
 from caddack.qsar.split import murcko_scaffold, scaffold_split
+
+# These scripts take positional arguments rather than flags, so `--help` used to
+# be read as a value: a path to open or a float to parse, which failed with a
+# traceback instead of usage. The docstring above is the usage.
+if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__)
+    raise SystemExit(0)
+
 
 ROOT = Path("/home/user/pdbbind/v2015")
 THRESH = float(sys.argv[1]) if len(sys.argv) > 1 else 0.7
@@ -62,17 +70,16 @@ for k, v in res.items():
         index.setdefault(r, []).append(k)
 seen = set()
 for _res_key, members in index.items():
-    if len(members) <= 60:
-        for i, a in enumerate(members):
-            for b in members[i+1:]:
-                key = (a, b) if a < b else (b, a)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if jaccard(res[a], res[b]) >= THRESH:
-                    ra, rb = find(a), find(b)
-                    if ra != rb:
-                        parent[ra] = rb
+    for i, a in enumerate(members):
+        for b in members[i+1:]:
+            key = (a, b) if a < b else (b, a)
+            if key in seen:
+                continue
+            seen.add(key)
+            if jaccard(res[a], res[b]) >= THRESH:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[ra] = rb
 prot = np.array([find(p) for p in ids], dtype=object)
 sizes = pd.Series(prot).value_counts()
 print(f"protein groups at Jaccard >= {THRESH}: {sizes.size} for {len(ids)} complexes; "

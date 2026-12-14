@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What does PDBbind's general set actually buy: accuracy, or coverage?
+"""What PDBbind's general set buys: accuracy, or coverage.
 
 Groups the test set by the BASELINE arm's applicability domain, so both arms are
 scored on the same molecules, and separately counts how many test ligands the
@@ -19,6 +19,14 @@ from caddack.qsar import canonicalize_smiles, parse_smiles
 from caddack.qsar.applicability import SimilarityAD
 from caddack.qsar.descriptors import mol_to_ecfp_array
 from caddack.qsar.split import murcko_scaffold, scaffold_split
+
+# These scripts take positional arguments rather than flags, so `--help` used to
+# be read as a value: a path to open or a float to parse, which failed with a
+# traceback instead of usage. The docstring above is the usage.
+if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__)
+    raise SystemExit(0)
+
 
 CACHE = sys.argv[1] if len(sys.argv) > 1 else "affinity_features_general_raw.npz"
 PICKLE = sys.argv[2] if len(sys.argv) > 2 else "pdbbind_examples.pkl"

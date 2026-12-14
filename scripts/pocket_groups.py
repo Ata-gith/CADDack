@@ -59,13 +59,22 @@ def chance_level(res: dict, n_pairs: int, seed: int) -> np.ndarray:
                      if a != b])
 
 
-def group(res: dict, threshold: float, max_members: int = 60):
+def group(res: dict, threshold: float, max_members: int | None = None):
     """Single-linkage over residue Jaccard, blocked by shared residue.
 
     All-pairs would be ~7M set intersections on the refined set, so pockets are
-    only compared when they share at least one residue key. Residues appearing in
-    more than ``max_members`` pockets are skipped as uninformative: they generate
-    most of the candidate pairs and link none of them.
+    only compared when they share at least one residue key. That blocking is
+    exact: two pockets with no residue in common have Jaccard 0.
+
+    ``max_members`` additionally skips residue keys held by more than that many
+    pockets. It is NOT exact and defaults to off. The reasoning for it was that
+    ubiquitous residues generate most of the candidate pairs and link none of
+    them, but a protein family with more members than the cap has all of its own
+    defining residues above it, so its members are never compared to each other.
+    On the refined set at Jaccard 0.5 a cap of 60 loses 195 of 1,975 links and
+    splits the largest family from 169 members into 127, which is why
+    build_fusion_demo.py -- which applies no cap -- reports 1,724 groups where a
+    capped run reports 1,919.
     """
     parent = {k: k for k in res}
 
@@ -82,10 +91,11 @@ def group(res: dict, threshold: float, max_members: int = 60):
 
     cand = set()
     for members in index.values():
-        if len(members) <= max_members:
-            for i, a in enumerate(members):
-                for b in members[i + 1:]:
-                    cand.add((a, b) if a < b else (b, a))
+        if max_members is not None and len(members) > max_members:
+            continue
+        for i, a in enumerate(members):
+            for b in members[i + 1:]:
+                cand.add((a, b) if a < b else (b, a))
 
     linked = 0
     for a, b in cand:
@@ -107,6 +117,11 @@ def main(argv=None):
     ap.add_argument("--n-random-pairs", type=int, default=20_000,
                     help="random pairs sampled to establish the chance level")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-members", type=int, default=None,
+                    help="skip residue keys held by more than N pockets. Off by "
+                         "default: it is a speed approximation that under-links "
+                         "large protein families, whose own residues all exceed "
+                         "any useful cap.")
     ap.add_argument("--general", action="store_true",
                     help="group the general set too, not only refined")
     ap.add_argument("--save-labels", type=Path, default=None,
@@ -139,7 +154,7 @@ def main(argv=None):
     above = (rnd > args.threshold).mean() * 100
     print(f"  => at the chosen {args.threshold}, chance reaches {above:.2f}%")
 
-    labels, n_cand, linked = group(res, args.threshold)
+    labels, n_cand, linked = group(res, args.threshold, args.max_members)
     print(f"\ncandidate pairs after blocking: {n_cand:,}")
     print(f"pairs linked at Jaccard >= {args.threshold}: {linked:,}")
     groups: dict = {}

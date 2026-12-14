@@ -163,7 +163,7 @@ def structure_payload(ex, decimals: int = 2) -> dict:
 
 
 def pick_showcase(records, n: int) -> list[str]:
-    """Choose complexes spanning the behaviour worth looking at.
+    """Choose complexes spanning the range of behaviour.
 
     A random sample would mostly show typical cases. The interesting ones are the
     extremes: confident and right, confident and wrong, and openly uncertain.
@@ -374,7 +374,7 @@ def _filter_pretrain_pool(general_ex, test_ex, data_dir: Path, threshold: float)
     Drops a complex if its ligand shares a Bemis-Murcko scaffold with any test
     ligand, or if its pocket matches any test pocket above ``threshold``
     Jaccard. Both filters are needed: the scaffold split controls ligands only,
-    and protein-level overlap is separately worth about 0.03 in r.
+    and protein-level overlap separately accounts for about 0.03 in r.
     """
     from caddack.qsar import canonicalize_smiles
     from caddack.qsar.split import murcko_scaffold
@@ -456,7 +456,7 @@ def main(argv=None) -> int:
     ap.add_argument("--hidden", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1e-3)
     # The N << P regime makes the KL term dominate the likelihood; tempering it
-    # was worth most of the achievable R2 on this split.
+    # accounted for most of the achievable R2 on this split.
     ap.add_argument("--kl-weight", type=float, default=0.01)
     ap.add_argument("--kl-warmup", type=int, default=5)
     ap.add_argument("--prior-sigma", type=float, default=1.0)

@@ -69,7 +69,7 @@ def structure_features(data_dir: Path, pdb_id: str, cutoff: float = 8.0,
 
     Recomputed from disk rather than taken from the cached GeometryRecord: the
     cache keeps only ATOM records within 6 A, which drops cofactors and metals
-    and truncates the longer-range gauss2 term. Doing it properly is worth about
+    and truncates the longer-range gauss2 term. Doing it properly accounts for about
     0.2 in correlation with affinity.
     """
     base = data_dir / "v2015" / pdb_id

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does a deep ensemble produce a better error signal than the Bayesian head?
+"""A deep ensemble's error signal against the Bayesian head's.
 
 The fusion model's epistemic term — sampled from a mean-field Gaussian posterior
 around one solution — ranks its own errors at rho = -0.069, i.e. slightly the

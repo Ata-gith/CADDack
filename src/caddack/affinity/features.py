@@ -13,7 +13,7 @@ and that is what makes the set work. A two-tower graph network given only atoms
 reached r 0.644 on a PDBbind scaffold split; a random forest on the 113
 structural numbers reaches 0.696 on the same split, and the network did not
 catch up when handed the same features. The pairwise structure appears to be the
-thing worth supplying rather than hoping a network discovers it from a few
+thing to supply directly rather than hoping a network discovers it from a few
 thousand examples.
 
 The fingerprint is the complement to that. Contact counts say what the interface

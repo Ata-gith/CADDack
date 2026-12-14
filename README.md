@@ -40,7 +40,7 @@ src/caddack/
   intervals are checked rather than assumed. The recommended model uses the spread across
   forest trees, which does track error (Spearman +0.21). A Bayesian two-tower variant
   separating *epistemic* from *aleatoric* uncertainty is kept in `caddack.gnn` as an
-  experiment: its epistemic term is 0.07% of predictive variance and correlates −0.08
+  experiment: its epistemic term is 2.7% of predictive variance and correlates −0.07
   with error, so it is reported as a negative result rather than a feature.
 - **Applicability domain.** Predictions on chemistry outside the training distribution
   are flagged instead of extrapolated.
@@ -92,24 +92,31 @@ Run `caddack --help` for all subcommands: `fetch`, `qsar-descriptors`, `qsar-tra
 |---|---|---|
 | 0.78 | 0.74 log units | 0.90 |
 
-**Binding affinity (PDBbind refined, scaffold split, p*K* units)** — three scaffold
-splits, mean ± sd:
+**Binding affinity (held out by scaffold from PDBbind refined, p*K* units)** — three
+splits, mean ± sd. The test set is refined-only throughout, so the rows are comparable
+even where the training set differs:
 
 | Model | MAE | R² | Pearson *r* |
 |---|---|---|---|
-| **random forest, 113 interaction features** | **1.069 ± 0.002** | **0.476 ± 0.015** | **0.693 ± 0.011** |
-| Bayesian two-tower network, same features | 1.150 | 0.387 | 0.626 |
+| **random forest, 1,137 features, trained with the general set — what ships** | **1.040 ± 0.005** | **0.502 ± 0.012** | **0.718 ± 0.010** |
+| random forest, 113 interaction features, refined only | 1.069 ± 0.002 | 0.476 ± 0.015 | 0.693 ± 0.011 |
+| Bayesian two-tower network, the same 113 features | 1.150 | 0.387 | 0.626 |
 | Bayesian two-tower network, towers only | 1.238 ± 0.086 | 0.306 ± 0.083 | 0.602 ± 0.038 |
 | *predict the mean* | 1.587 | 0.00 | — |
 
-The random forest is what `caddack.affinity` ships. The network came first and remains
-in `caddack.gnn`, but it trails on every metric and continues to trail when given the
-same features, so it is not the recommended path. Most of the forest's advantage comes
-from features describing atom **pairs** across the interface — Vina's interaction terms
-plus contact counts binned by element pair and distance — rather than from the model
-class.
+The first row is what `caddack.affinity` ships and what `docs/affinity.json` records:
+1,137 features — 113 structural plus 1024 ECFP4 bits — over 10,805 training complexes
+from the refined and general sets. The browser serves an 80-tree copy of it at *r* 0.698,
+capped to keep the bundle under 2 MB. The network came first and remains in
+`caddack.gnn`, but it trails on every metric and continues to trail when given the same
+features, so it is not the recommended path. Most of the forest's advantage comes from
+features describing atom **pairs** across the interface — Vina's interaction terms plus
+contact counts binned by element pair and distance — rather than from the model class.
 
-Interval coverage is close to nominal (68% / 95%). For context, on CASF-style core
+Interval coverage for that forest is 74% at ±1σ and 96% at ±2σ, against 68% and 95%
+ideal. The 80-tree browser copy's own spread runs narrower — 53% at ±1σ, because depth
+caps make its trees agree with each other more than the full forest's do — so the page
+quotes the full forest's interval and says so on the upload panel. For context, on CASF-style core
 holdouts classical scoring functions reach Pearson *r* ≈ 0.57–0.61 and tuned deep models
 0.78–0.86; this sits between them, which is a fair reflection of an untuned model with a
 deliberately simple feature set. That comparison is approximate — the core set differs —
