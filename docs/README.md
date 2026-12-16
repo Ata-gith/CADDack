@@ -95,6 +95,7 @@ earlier still counts:
 | `pretrain_general.py` | whether pretraining on the general set helps, with the pool filtered against the test set on ligands *and* proteins |
 | `protein_split.py` | the same splits for the forest, against a same-size random-drop control |
 | `pocket_groups.py` | where chance tops out on pocket-residue Jaccard, which is what makes the protein groups defensible |
+| `pose_ranking.py` | whether the forest or Vina's terms can rank a pose, with a control that separates clash detection from binding-mode ranking |
 | `benchmark_molnet.py` | the 2D GNNs on MoleculeNet, under either split |
 | `dataset_size.py` | how much of the error is the amount of data |
 | `ensemble_fusion.py` / `ensemble_eval.py` | whether an ensemble of networks beats one |
@@ -144,7 +145,13 @@ band. The accuracy ceiling in this regime is set by the number of labelled
 complexes and the noise in the labels, not by which of the two architectures is
 used.
 
-What each one cannot do is the sharper distinction. The forest cannot rank poses.
+What each one cannot do is the sharper distinction. **The forest cannot rank
+poses, now measured rather than asserted**: displacing a whole ligand rigidly and
+asking which pose scores higher, it prefers the native one on 0.547 of complexes
+at 1 A and 0.607 at 5 A, with margins of 0.014 and 0.331 pK, against a chance
+level of 0.500. At the half-angstrom-to-two-angstrom resolution that matters for
+building a ligand it is indistinguishable from a coin. That is not a flaw: 1,030
+of its 1,137 features describe the ligand's identity rather than its placement.
 The network's uncertainty is almost entirely the learned noise term: measured on
 the shipped bundle, its epistemic component is 2.7% of predictive variance (median
 1.8% per complex) and correlates -0.072 with absolute error, so the forest is the
@@ -743,6 +750,42 @@ It warms the interaction-term cache over the pool first, because
 covered the refined set only — which would have made the whole pretraining stage
 a no-op that still printed a pool size. The script refuses rather than reporting
 such a run.
+
+### What the pose numbers are actually measuring
+
+The decoys in this section are rigid displacements, and a rigid displacement
+drives the ligand into the protein. A score that notices only a steric clash
+therefore wins every comparison without knowing anything about binding modes.
+The contact-loss confound was already controlled for above, with a rotation-only
+decoy that keeps the ligand centred; clash was not, and a 180-degree rotation in
+a tight pocket clashes as surely as a translation does.
+
+Separating the two, on 150 refined complexes:
+
+| shift (Å) | forest, preferred | Vina all terms | Vina, repulsion removed |
+|---|---|---|---|
+| 0.5 | 0.567 | **0.980** | 0.567 |
+| 1.0 | 0.547 | **1.000** | 0.640 |
+| 2.0 | 0.567 | **1.000** | 0.560 |
+| 3.0 | 0.580 | **1.000** | 0.427 |
+| 5.0 | 0.607 | **1.000** | 0.500 |
+
+Vina's terms look flawless and are not. Repulsion accounts for the entire margin
+— +2.19 of +2.46 kcal/mol at 0.5 Å, +178.70 of +178.44 at 5 Å, the latter plainly
+not a binding energy. Remove it and the attractive terms sit at chance, and at
+3 Å they *prefer the displaced pose*. The terms detect clash; they do not rank
+binding modes.
+
+This qualifies rather than overturns the margins reported above, and the
+qualification applies to the network too, whose decoys are the same rigid
+displacements. A pose score that clears a clash test has shown it can reject an
+atom sitting inside a backbone, which is a hard constraint and useful as one. It
+has not shown it can choose between two clash-free arrangements. **The honest
+estimate of that ability in this repo is the re-docking result — 60% top-1 within
+2 Å — because Vina's own search produces clash-free alternatives and the score has
+to rank them.**
+
+Reproduce with `python scripts/pose_ranking.py --data-dir /path/to/pdbbind`.
 
 ### Pose discrimination
 
