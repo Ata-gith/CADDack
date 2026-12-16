@@ -691,6 +691,59 @@ plus donor/acceptor and two burial shells per geometry node — 18 extra feature
 per atom. Paired: +0.015 at seed 1, −0.008 at seed 0, mean +0.004. Opposite
 signs, well inside the noise floor. The model is not short of features.
 
+**General-set pretraining: no effect at a matched budget.** The refined set gives
+2,959 training complexes; the general set holds 8,139 more with weaker labels,
+which is the obvious thing to try on a model this data-limited. Two seeds, the
+pretrained arm paired against its own baseline at the same split seed:
+
+| seed | baseline *r* | pretrained *r* | Δ |
+|---|---|---|---|
+| 0 | 0.654 | 0.698 | **+0.044** |
+| 1 | 0.650 | 0.636 | −0.014 |
+
+Mean **+0.015 ± 0.041** against a noise floor of 0.024, so this is a null. The
+spreads are the tell: 0.044 across the pretrained arm against 0.003 across the
+baseline. Pretraining did not move the mean, it made the outcome unstable, and
+the two runs straddle the baseline rather than sitting above it. MAE goes 1.137 ±
+0.022 to 1.108 ± 0.085 and R² 0.407 ± 0.018 to 0.425 ± 0.088 — the same pattern.
+1σ coverage does not improve either: 0.684 and 0.607 against baselines of 0.701
+and 0.714.
+
+Seed 0 alone would have read as a result. +0.044 clears the 0.034 expected
+scatter of a difference between two runs, which is what clearing a noise bar once
+in twenty looks like, and it is the reason the arms here are paired at two seeds
+rather than reported singly.
+
+**What the filtering costs, and why it matters more than the result.** The pool
+is filtered against the test set on ligands *and* proteins before any training:
+at seed 0, 5,959 of 8,139 general-set complexes survive, with 293 dropped for
+sharing a test scaffold and **1,887 for sharing a test pocket** above Jaccard
+0.5. The protein filter removes six times what the scaffold filter does. An
+implementation that filtered on scaffolds alone — the obvious one — would hand
+the pretraining stage a sixth of the test set's proteins and produce a confident
+gain that was leakage.
+
+**What this is not.** It is a null at a *matched gradient budget*: 6 epochs over
+~5,959 complexes is 35,754 complex-updates against the 35,508 the 12-epoch
+fine-tune performs over 2,959. That budget was chosen to keep a seed near ninety
+minutes, not because it is optimal. Two seeds at ±0.041 only rule out effects
+larger than about 0.08. Untested: 12 pretraining epochs, and a lower fine-tuning
+learning rate — the fine-tune stage uses the same 1e-3 as the baseline with a
+fresh optimiser, so twelve epochs on 2,959 complexes may simply overwrite
+whatever the general set taught.
+
+Reproduce with
+
+```bash
+python scripts/pretrain_general.py --data-dir /path/to/pdbbind --seeds 0 1
+```
+
+It warms the interaction-term cache over the pool first, because
+`build_fusion_demo` drops a complex with no cached terms and the shipped cache
+covered the refined set only — which would have made the whole pretraining stage
+a no-op that still printed a pool size. The script refuses rather than reporting
+such a run.
+
 ### Pose discrimination
 
 Every training complex is a crystal structure, so nothing in the objective says
