@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import sys
+from typing import NamedTuple
 
 import numpy as np
 
@@ -178,14 +179,17 @@ def consensus_sites(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
         e = probe_energies(grid, pocket, z_pocket, z)
         k = max(1, int(len(grid) * keep_frac))
         best = np.argsort(e)[:k]                       # most favourable, lower is better
-        per_type[sym] = [(c, float(e[best].mean()))
+        # Each cluster carries its centre, its mean energy AND its size. Size is
+        # what FTMap actually ranks on: a druggable site is a volume many probes
+        # like, while a one-point crevice is a deep well that holds nothing.
+        per_type[sym] = [(c.mean(axis=0), float(e[best].mean()), len(c))
                          for c in cluster(grid[best], link)]
 
     # A consensus site is a place where clusters of different types overlap.
-    centres = [(c.mean(axis=0), sym, en)
-               for sym, cl in per_type.items() for c, en in cl]
+    centres = [(c, sym, en, sz)
+               for sym, cl in per_type.items() for c, en, sz in cl]
     used, sites = set(), []
-    for i, (ci, _si, _ei) in enumerate(centres):
+    for i, (ci, _si, _ei, _zi) in enumerate(centres):
         if i in used:
             continue
         members = [i]
@@ -195,11 +199,30 @@ def consensus_sites(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
         used.update(members)
         types = {centres[m][1] for m in members}
         pts = np.stack([centres[m][0] for m in members])
-        sites.append((pts.mean(axis=0), len(types),
-                      float(np.mean([centres[m][2] for m in members]))))
-    # FTMap's criterion: more distinct probe types first, energy only to break ties.
-    sites.sort(key=lambda s: (-s[1], s[2]))
+        sites.append(Site(centre=pts.mean(axis=0),
+                          n_types=len(types),
+                          energy=float(np.mean([centres[m][2] for m in members])),
+                          size=int(sum(centres[m][3] for m in members))))
     return sites
+
+
+class Site(NamedTuple):
+    centre: np.ndarray
+    n_types: int
+    energy: float
+    size: int
+
+
+# Three ways to pick the best site from the same set, so the ranking criterion
+# can be measured rather than argued about. "types" is what FTMap says in
+# summary -- how many distinct probes agree. "size" is what its consensus
+# clusters are actually ordered by. "energy" is the naive choice.
+RANKERS = {
+    "types": lambda s: (-s.n_types, s.energy),
+    "size": lambda s: (-s.size, s.energy),
+    "types+size": lambda s: (-s.n_types, -s.size),
+    "energy": lambda s: (s.energy,),
+}
 
 
 def main(argv=None):
@@ -240,7 +263,8 @@ def main(argv=None):
 
     # Every predictor chooses from the SAME cavity grid, in the same run, so the
     # comparison cannot drift on grid settings the way two scripts would.
-    order = ["consensus", "energy-only", "buried", "centroid", "random", "deep"]
+    order = [*(f"rank:{k}" for k in RANKERS),
+             "buried", "centroid", "random", "deep"]
     res = {k: {"dist": [], "cover": []} for k in order}
     ntypes, nsites, skipped = [], [], 0
 
@@ -277,11 +301,12 @@ def main(argv=None):
             skipped += 1
             continue
         nsites.append(len(sites))
-        ntypes.append(sites[0][1])
+        ntypes.append(max(st.n_types for st in sites))
 
-        # The comparison that isolates the consensus criterion: same sites,
-        # ranked by energy alone.
-        by_energy = sorted(sites, key=lambda s: s[2])
+        # Every ranking criterion picks from the SAME site set, so a
+        # difference between them is the criterion and nothing else.
+        picked = {f"rank:{k}": min(sites, key=fn).centre
+                  for k, fn in RANKERS.items()}
 
         # The geometric baselines, on this same grid.
         from scipy.spatial import cKDTree
@@ -290,8 +315,7 @@ def main(argv=None):
         nb = np.fromiter((len(q) for q in tr.query_ball_point(grid, args.burial_radius)),
                          dtype=int, count=len(grid))
 
-        for key, pt in (("consensus", sites[0][0]),
-                        ("energy-only", by_energy[0][0]),
+        for key, pt in (*picked.items(),
                         ("buried", grid[int(np.argmax(nb))]),
                         ("centroid", pocket.mean(axis=0)),
                         ("random", grid[rng.integers(len(grid))]),
@@ -305,12 +329,12 @@ def main(argv=None):
     print(f"  {n} scored, {skipped} skipped")
     print(f"  consensus sites per pocket: median {int(np.median(nsites))}; "
           f"top site agreed by {np.mean(ntypes):.2f} of {len(PROBES)} probe types")
-    print(f"\n{'predictor':<14}{'dist to ligand (A)':>26}"
+    print(f"\n{'predictor':<18}{'dist to ligand (A)':>26}"
           f"{'coverage within ' + str(args.near) + ' A':>26}")
-    print(f"{'':<14}{'median':>10}{'mean':>8}{'<2A':>8}{'median':>12}{'mean':>8}")
+    print(f"{'':<18}{'median':>10}{'mean':>8}{'<2A':>8}{'median':>12}{'mean':>8}")
     for k in order:
         d, c = np.array(res[k]["dist"]), np.array(res[k]["cover"])
-        print(f"{k:<14}{np.median(d):>10.2f}{d.mean():>8.2f}{(d < 2).mean():>8.2f}"
+        print(f"{k:<18}{np.median(d):>10.2f}{d.mean():>8.2f}{(d < 2).mean():>8.2f}"
               f"{np.median(c):>12.2f}{c.mean():>8.2f}")
     print("\n'random' is the floor. 'buried' and 'centroid' are what a probe map has\n"
           "to beat: on a pre-carved pocket they are nearly unbeatable, which is why\n"

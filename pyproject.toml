@@ -19,7 +19,11 @@ dependencies = [
 
 [project.optional-dependencies]
 gnn = [
-    "torch>=2.0",
+    # torch 2.16 removed torch.jit.script, which torch_geometric still calls at
+    # import time as late as 2.8.1 -- so an unpinned install of both fails during
+    # test collection with "module 'torch.jit' has no attribute 'script'".
+    # Nothing here uses torch.jit; the cap can lift once torch_geometric does.
+    "torch>=2.0,<2.16",
     "torch-geometric>=2.3",
     "rdkit>=2023.3",
 ]
