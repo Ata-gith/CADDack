@@ -96,6 +96,7 @@ earlier still counts:
 | `protein_split.py` | the same splits for the forest, against a same-size random-drop control |
 | `pocket_groups.py` | where chance tops out on pocket-residue Jaccard, which is what makes the protein groups defensible |
 | `pose_ranking.py` | whether the forest or Vina's terms can rank a pose, with a control that separates clash detection from binding-mode ranking |
+| `pose_gradient.py` | whether any scorer here ranks CLASH-FREE poses, the go/no-go test for fragment growing, with its criterion fixed before the first run |
 | `benchmark_molnet.py` | the 2D GNNs on MoleculeNet, under either split |
 | `dataset_size.py` | how much of the error is the amount of data |
 | `ensemble_fusion.py` / `ensemble_eval.py` | whether an ensemble of networks beats one |
@@ -770,6 +771,11 @@ Separating the two, on 150 refined complexes:
 | 3.0 | 0.580 | **1.000** | 0.427 |
 | 5.0 | 0.607 | **1.000** | 0.500 |
 
+(The reading that the attractive terms are simply at chance is qualified by the
+clash-free measurement above: it holds on these unfiltered decoys, because every
+attractive term rewards proximity and so prefers a pose jammed into the protein,
+and it reverses once the decoys are filtered for clash.)
+
 Vina's terms look flawless and are not. Repulsion accounts for the entire margin
 — +2.19 of +2.46 kcal/mol at 0.5 Å, +178.70 of +178.44 at 5 Å, the latter plainly
 not a binding energy. Remove it and the attractive terms sit at chance, and at
@@ -786,6 +792,83 @@ estimate of that ability in this repo is the re-docking result — 60% top-1 wit
 to rank them.**
 
 Reproduce with `python scripts/pose_ranking.py --data-dir /path/to/pdbbind`.
+
+### Ranking clash-free poses: the de novo go/no-go test
+
+The section below establishes that the pose margins here come from steric clash.
+A fragment-growing search needs more than that: a score that keeps improving as
+a partly-built ligand gets closer to right, over poses that do not clash. Whether
+any scorer here has one was measured before any generator was written, against a
+criterion committed before the first run.
+
+**Decoys.** Rigid-body perturbations of the crystal ligand, rejected unless no
+ligand-pocket contact falls below 1.61 Å — the 5th percentile of the closest
+contact across 400 refined crystal poses, whose median is 1.89 Å. The bar is
+dataset-level, so no scored term is selected on. `--clash-mode at-least-native`
+tightens it to each complex's own closest contact; the two bracket the answer.
+300 complexes sampled at random, about 6,000 accepted decoys per mode.
+
+**Pairwise accuracy, native against one decoy, by how wrong the decoy is**
+(chance 0.500; the stringent mode in brackets):
+
+| scorer | 0–1 Å | 1–2 Å | 2–4 Å | 4+ Å | top-1 of 20 | ρ(score, RMSD) |
+|---|---|---|---|---|---|---|
+| forest, 1,137 features | 0.576 (0.589) | 0.560 (0.598) | 0.493 (0.449) | 0.420 (0.405) | 0.083 (0.093) | +0.064 (+0.087) |
+| **Vina, all terms** | **0.948 (0.886)** | **0.999 (0.998)** | **0.998 (0.996)** | **0.994 (0.994)** | **0.743 (0.567)** | **+0.677 (+0.660)** |
+| Vina, repulsion removed | 0.648 (0.747) | 0.681 (0.812) | 0.816 (0.911) | 0.965 (0.983) | 0.050 (0.157) | +0.501 (+0.555) |
+
+**Vina's full term set passes in both modes**; the forest fails in both. Chance
+top-1 is 0.048.
+
+**The forest is insensitive, not inverted.** Its ρ is about +0.07 and its
+pairwise accuracy drifts from 0.58 near the native to 0.42 far from it: no usable
+signal in either direction. That is what 1,030 of its 1,137 features not
+depending on placement looks like. An earlier run put ρ at −0.40 and read as an
+active preference for displaced poses; that run had taken the first 300
+complexes from a cache ordered by affinity, so it described the 300 weakest
+binders — mean p*K* 2.91 against 6.38, ligands of 16.5 heavy atoms against 26.2.
+The loader now samples at random and says so.
+
+**The two halves of Vina do different jobs.** Repulsion supplies the fine
+discrimination, which is why removing it collapses top-1 from 0.743 to 0.050
+while leaving ρ at +0.50: the attractive terms know the pose is roughly right but
+cannot pick the native out of near-native company. The attractive terms supply
+the coarse gradient, rising from 0.65 at sub-ångström to 0.97 beyond 4 Å. A
+search needs both, and the clash term is doing positional work rather than only
+rejecting the impossible.
+
+**This also corrects the reading below that the attractive terms are at chance.**
+They are, on *unfiltered* decoys, and for a reason worth keeping in mind: gauss1,
+gauss2, hydrophobic and hbond all reward proximity, so a pose jammed into the
+protein looks excellent to them. Strip repulsion and a clashing decoy scores
+*better* the harder it clashes — which is why that measurement got worse with
+displacement, 0.567 at 0.5 Å down to 0.427 at 3 Å. On clash-filtered poses the
+pathology is gone and the ordering reverses. "Vina minus repulsion" is therefore
+not a scorer anyone should use in the wild; it is interpretable only on poses
+already filtered.
+
+**Verdict: PASS.** Fragment growing is not blocked for want of a pose score,
+provided the reward is Vina's interaction terms. The forest must not be the
+reward: it would leave a search with nothing to climb.
+
+Two limits of this test, both making it the easy version. Decoys are rigid
+transforms of the crystal conformer, so there is no torsional error and RMSD
+needs no symmetry correction, while a grown ligand has both. And
+`at-least-native` constrains the single closest contact, not total repulsion, so
+a decoy can clear it and still be more crowded overall — the stringent end of the
+bracket is less stringent than its name.
+
+Clash-free decoys are also scarce: 7.4% of attempts were accepted at the
+dataset-level bar and 2.3% at the stringent one. In a tight pocket there are few
+alternative placements that do not collide, which is a point in favour of the
+clash filter rather than against it.
+
+Reproduce with
+
+```bash
+python scripts/pose_gradient.py --data-dir /path/to/pdbbind --clash-mode absolute
+python scripts/pose_gradient.py --data-dir /path/to/pdbbind --clash-mode at-least-native
+```
 
 ### Pose discrimination
 
