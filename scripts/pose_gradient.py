@@ -13,13 +13,24 @@ gets closer to right. That is a gradient over poses that do not clash.
 This measures whether any scorer available here has one.
 
 **Decoys.** Rigid-body perturbations of the crystal ligand -- a random rotation
-about its centroid plus a random translation -- kept only when the decoy's Vina
-repulsion term is no worse than the native's. The clash signal is removed by
-construction, so a scorer that reads only clash scores at chance here. Decoys
+about its centroid plus a random translation -- kept only when no ligand atom
+comes closer to a pocket atom than --clash-min-dist. The clash signal is removed
+by construction, so a scorer that reads only clash scores at chance here. Decoys
 are drawn across a spread of RMSD so the gradient, not just the argmax, is
 visible. Acceptance rate and achieved RMSD are reported: if clash-free decoys
 cannot be generated at all beyond about an angstrom, that is itself the answer,
 and it means clash and binding mode are not separable at this scale.
+
+The threshold is GEOMETRIC and DATASET-LEVEL, not per-complex, and that matters.
+The first version of this script rejected any decoy whose Vina repulsion exceeded
+its own native's. Every surviving decoy then had repulsion <= native by
+construction, so the repulsion term argued *for* the decoys and the full-Vina arm
+scored its own natives down -- top-1 0.119 against 0.424 for the same score with
+repulsion removed. That was an artefact of the sampler, not a property of Vina.
+The default 1.61 A is the 5th percentile of the closest ligand-pocket contact
+across 400 refined crystal poses (median 1.89 A), so an accepted decoy is at
+least as uncrowded as 95% of real structures, and the same bar applies to every
+complex.
 
 **Two numbers, because a reward needs both.**
 
@@ -133,6 +144,12 @@ def perturb(lig: np.ndarray, rng, max_shift: float, max_angle: float) -> np.ndar
     return (lig - c) @ R.T + c + d
 
 
+def _min_contact(lig: np.ndarray, pocket: np.ndarray) -> float:
+    """Closest ligand-pocket atom distance, the clash test."""
+    d = np.linalg.norm(lig[:, None, :] - pocket[None, :, :], axis=-1)
+    return float(d.min())
+
+
 def spearman(a: np.ndarray, b: np.ndarray) -> float:
     if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
         return np.nan
@@ -202,8 +219,21 @@ def main(argv=None):
     ap.add_argument("--max-shift", type=float, default=6.0)
     ap.add_argument("--max-tries", type=int, default=400,
                     help="rejection-sampling attempts per decoy")
-    ap.add_argument("--clash-tol", type=float, default=0.0,
-                    help="allow this much more repulsion than the native pose")
+    ap.add_argument("--clash-mode", choices=["absolute", "at-least-native"],
+                    default="absolute",
+                    help="absolute: a decoy must clear --clash-min-dist, a "
+                         "dataset-level bar, so a decoy may still be more "
+                         "crowded than its own native and the repulsion term "
+                         "legitimately penalises that. at-least-native: a decoy "
+                         "must be no more crowded than its own native, so "
+                         "repulsion cannot favour the native at all and any "
+                         "discrimination left is shape and chemistry. The two "
+                         "bracket the answer; report both.")
+    ap.add_argument("--clash-min-dist", type=float, default=1.61,
+                    help="reject a decoy with any ligand-pocket contact closer "
+                         "than this. Default is the 5th percentile of native "
+                         "crystal contacts, so the bar is dataset-level rather "
+                         "than per-complex and no scored term is selected on.")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
 
@@ -218,15 +248,22 @@ def main(argv=None):
             np.r_[VINA_W[:2], 0.0, VINA_W[3:]] @ x[VINA_IDX]),
     }
     # Every scorer is oriented so that LOWER is better, like an energy.
-    stats = {k: {"top1": 0, "rho": []} for k in scorers}
+    stats = {k: {"top1": 0, "rho": [], "band": {}} for k in scorers}
+    # Pairwise accuracy by how wrong the decoy is. top-1 over a decoy set whose
+    # median sits at half an angstrom mostly asks whether the score can separate
+    # a pose from itself; a growth reward needs to separate 2 A wrong from right.
+    BANDS = [(0.0, 1.0), (1.0, 2.0), (2.0, 4.0), (4.0, 99.0)]
     n_done, tries_used, accepted, rmsds = 0, 0, 0, []
 
     for _pid, z, xyz, nlig, smi in complexes:
         xn = features_from_atoms(z, [tuple(p) for p in xyz], nlig, smi, fp_bits=nbits)
         if xn is None:
             continue
-        rep_native = float(xn[REPULSION_I])
-        native = xyz[:nlig]
+        native, pocket = xyz[:nlig], xyz[nlig:]
+        if not len(pocket):
+            continue
+        bar = (args.clash_min_dist if args.clash_mode == "absolute"
+               else _min_contact(native, pocket))
 
         feats, rms = [], []
         for _ in range(args.decoys):
@@ -239,8 +276,8 @@ def main(argv=None):
                                          fp_bits=nbits)
                 if xd is None:
                     continue
-                if float(xd[REPULSION_I]) > rep_native + args.clash_tol:
-                    continue                        # clashes more than native
+                if _min_contact(moved, pocket) < bar:
+                    continue                        # too crowded to be a real pose
                 feats.append(xd)
                 rms.append(float(np.sqrt(((moved - native) ** 2).sum(axis=1).mean())))
                 accepted += 1
@@ -255,6 +292,13 @@ def main(argv=None):
             s_dec = np.array([fn(f) for f in feats])
             stats[name]["top1"] += int(s_native < s_dec.min())
             stats[name]["rho"].append(spearman(s_dec, rms_arr))
+            for lo, hi in BANDS:
+                m = (rms_arr >= lo) & (rms_arr < hi)
+                if not m.any():
+                    continue
+                w, t = stats[name]["band"].get((lo, hi), (0, 0))
+                stats[name]["band"][(lo, hi)] = (
+                    w + int((s_native < s_dec[m]).sum()), t + int(m.sum()))
 
     if not n_done:
         raise SystemExit("no complex yielded enough clash-free decoys; "
@@ -262,7 +306,10 @@ def main(argv=None):
 
     acc = accepted / max(tries_used, 1)
     r = np.array(rmsds)
-    print(f"\n{n_done} complexes scored, {accepted} clash-free decoys "
+    print(f"\nclash mode: {args.clash_mode}"
+          + (f" (>= {args.clash_min_dist} A)" if args.clash_mode == "absolute"
+             else " (>= each complex's own native contact)"))
+    print(f"{n_done} complexes scored, {accepted} clash-free decoys "
           f"({acc * 100:.1f}% of {tries_used} attempts accepted)")
     print(f"decoy RMSD from native: median {np.median(r):.2f} A, "
           f"10th {np.percentile(r, 10):.2f}, 90th {np.percentile(r, 90):.2f}")
@@ -276,6 +323,18 @@ def main(argv=None):
         verdicts[name] = ("PASS" if (t >= 0.50 and rho >= 0.30)
                           else "MARGINAL" if (t >= 0.20 or rho >= 0.15)
                           else "KILL")
+    print("\npairwise accuracy, native vs one decoy, by how wrong the decoy is "
+          "(chance 0.500):")
+    hdr = "".join(f"{f'{lo:g}-{hi:g} A' if hi < 99 else '4+ A':>12}" for lo, hi in BANDS)
+    print(f"{'scorer':<24}{hdr}{'  (n decoys)':>14}")
+    for name in scorers:
+        cells, tot = "", 0
+        for b in BANDS:
+            w, t = stats[name]["band"].get(b, (0, 0))
+            cells += f"{(w / t):>12.3f}" if t else f"{'-':>12}"
+            tot += t
+        print(f"{name:<24}{cells}{tot:>14}")
+
     print("\nagainst the criterion fixed in this script's docstring:")
     for name, v in verdicts.items():
         print(f"  {name:<24} {v}")
