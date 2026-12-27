@@ -168,7 +168,8 @@ _SYMBOL_Z = {
 }
 
 
-def load_complexes(data_dir: pathlib.Path | None, limit: int):
+def load_complexes(data_dir: pathlib.Path | None, limit: int,
+                   sample_seed: int = 0):
     """Crystal complexes as (id, z, xyz, n_ligand, smiles).
 
     Prefers the full PDBbind cache; falls back to the coordinates shipped in the
@@ -187,7 +188,12 @@ def load_complexes(data_dir: pathlib.Path | None, limit: int):
                         np.asarray(g.positions, float), int(g.n_ligand),
                         e.ligand_smiles))
         print(f"source: {cache} ({len(out)} refined complexes)")
-        return out[:limit] if limit else out
+        if limit and limit < len(out):
+            idx = np.random.default_rng(sample_seed).permutation(len(out))[:limit]
+            out = [out[i] for i in sorted(idx)]
+            print(f"  sampled {len(out)} at random (the cache is ordered by "
+                  f"affinity, so a prefix is not a sample)")
+        return out
 
     out, seen = [], set()
     for name in ("fusion.json", "fusion_protein.json", "fusion_both.json"):
@@ -238,7 +244,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     predict, nbits = load_forest(ROOT / "docs" / "affinity.json")
-    complexes = load_complexes(args.data_dir, args.n_complexes)
+    complexes = load_complexes(args.data_dir, args.n_complexes, args.seed)
     rng = np.random.default_rng(args.seed)
 
     scorers = {
