@@ -90,11 +90,14 @@ def probe_energies(grid: np.ndarray, pocket: np.ndarray,
                    z_pocket: list[int], z_probe: int) -> np.ndarray:
     """Vina interaction energy of a single probe atom at each grid point.
 
-    Vectorised over the grid via a KD-tree, because calling vina_terms once per
-    point is far too slow for a whole-protein search: tens of thousands of points
-    against thousands of atoms. Checked against the scalar implementation in
-    tests/test_hotspot_map.py, which is what makes this safe to use -- the terms
-    and radii are read from caddack.docking.scoring rather than restated.
+    Vectorised over ALL (grid point, receptor atom) pairs at once, via a sparse
+    neighbour matrix, because the per-point loop this replaced cost about 1.4 ms
+    a point -- fine for a few thousand, hopeless for the hundreds of thousands a
+    molecular probe with orientation sampling needs.
+
+    The weights, radii and typing come from caddack.docking.scoring rather than
+    being restated; only the summation is local. tests/test_hotspot_map.py checks
+    it reproduces vina_terms point by point, which is what makes that safe.
     """
     from scipy.spatial import cKDTree
 
@@ -110,37 +113,40 @@ def probe_energies(grid: np.ndarray, pocket: np.ndarray,
     zp = np.asarray(z_pocket, dtype=int)
     r_poc = _radii(zp)
     r_probe = float(_radii(np.array([z_probe]))[0])
-    # Hydrophobic typing needs the pocket's own bonding, so it is computed on the
-    # receptor alone; a lone probe atom has no neighbours to disqualify it.
     hydro_poc = _hydrophobic_mask(zp, pocket)
     polar_poc = np.isin(zp, list(_POLAR))
     probe_polar = bool(np.isin([z_probe], list(_POLAR))[0])
     probe_hydro_base = bool(_hydrophobic_mask(np.array([z_probe]),
                                               np.zeros((1, 3)))[0])
 
-    tree = cKDTree(pocket)
     out = np.zeros(len(grid))
-    for i, neigh in enumerate(tree.query_ball_point(grid, _PAIR_CUTOFF)):
-        if not neigh:
-            continue
-        j = np.fromiter(neigh, dtype=int)
-        rr = np.linalg.norm(pocket[j] - grid[i], axis=1)
-        d = rr - (r_probe + r_poc[j])
-        g1 = np.exp(-((d / 0.5) ** 2)).sum()
-        g2 = np.exp(-(((d - 3.0) / 2.0) ** 2)).sum()
-        rep = (np.where(d < 0, d, 0.0) ** 2).sum()
+    if not len(grid) or not len(pocket):
+        return out
+
+    pairs = cKDTree(grid).sparse_distance_matrix(
+        cKDTree(pocket), _PAIR_CUTOFF, output_type="coo_matrix")
+    gi, pj, rr = pairs.row, pairs.col, pairs.data
+    if not len(gi):
+        return out
+    # sparse_distance_matrix drops exact zeros, which only arise when a probe
+    # sits exactly on an atom; those are clashes and are handled below.
+    d = rr - (r_probe + r_poc[pj])
+
+    np.add.at(out, gi, WEIGHTS["gauss1"] * np.exp(-((d / 0.5) ** 2)))
+    np.add.at(out, gi, WEIGHTS["gauss2"] * np.exp(-(((d - 3.0) / 2.0) ** 2)))
+    np.add.at(out, gi, WEIGHTS["repulsion"] * np.where(d < 0, d, 0.0) ** 2)
+    if probe_polar:
+        m = polar_poc[pj]
+        np.add.at(out, gi[m], WEIGHTS["hbond"] * np.clip(-d[m] / 0.7, 0.0, 1.0))
+    if probe_hydro_base:
         # A carbon probe within a bond length of a pocket N/O is not hydrophobic,
-        # which is how _hydrophobic_mask types it when the probe is part of the
-        # system. An N/O probe is never hydrophobic, so this only binds for C.
-        probe_hydro = probe_hydro_base and not (
-            (rr < _BOND_CUTOFF) & polar_poc[j]).any()
-        hyd = (np.clip(1.5 - d, 0.0, 1.0)[hydro_poc[j]].sum()
-               if probe_hydro else 0.0)
-        hb = (np.clip(-d / 0.7, 0.0, 1.0)[polar_poc[j]].sum()
-              if probe_polar else 0.0)
-        out[i] = (WEIGHTS["gauss1"] * g1 + WEIGHTS["gauss2"] * g2
-                  + WEIGHTS["repulsion"] * rep + WEIGHTS["hydrophobic"] * hyd
-                  + WEIGHTS["hbond"] * hb)
+        # which is how _hydrophobic_mask types it when the probe is in the system.
+        disq = np.zeros(len(grid), dtype=bool)
+        bad = (rr < _BOND_CUTOFF) & polar_poc[pj]
+        disq[gi[bad]] = True
+        m = hydro_poc[pj] & ~disq[gi]
+        np.add.at(out, gi[m],
+                  WEIGHTS["hydrophobic"] * np.clip(1.5 - d[m], 0.0, 1.0))
     return out
 
 
@@ -168,9 +174,106 @@ def cluster(points: np.ndarray, link: float) -> list[np.ndarray]:
     return [points[np.array(v)] for v in groups.values()]
 
 
+# Rigid molecular probes, heavy atoms only, as (atomic number, offset) from the
+# probe's own centre. The point of these is size: a lone carbon fits in any
+# crevice, including the interior ones that sank the single-atom version, while
+# a benzene ring can only sit where a fragment could. FTMap's sixteen probes are
+# whole organic molecules for exactly this reason.
+def _benzene():
+    r, out = 1.39, []
+    for k in range(6):
+        a = k * np.pi / 3.0
+        out.append((6, (r * np.cos(a), r * np.sin(a), 0.0)))
+    return out
+
+
+PROBE_MOLECULES = {
+    "water": [(8, (0.0, 0.0, 0.0))],
+    "methanol": [(6, (-0.71, 0.0, 0.0)), (8, (0.71, 0.0, 0.0))],
+    "ethanol": [(6, (-1.25, -0.2, 0.0)), (6, (0.2, 0.3, 0.0)),
+                (8, (1.15, -0.75, 0.0))],
+    "formamide": [(6, (0.0, -0.35, 0.0)), (8, (1.15, 0.3, 0.0)),
+                  (7, (-1.15, 0.3, 0.0))],
+    "benzene": _benzene(),
+}
+
+
+def random_rotations(n: int, seed: int = 0) -> np.ndarray:
+    """n uniform random rotation matrices, fixed by seed so runs compare."""
+    rng = np.random.default_rng(seed)
+    out = np.empty((n, 3, 3))
+    for i in range(n):
+        u1, u2, u3 = rng.random(3)
+        q = np.array([np.sqrt(1 - u1) * np.sin(2 * np.pi * u2),
+                      np.sqrt(1 - u1) * np.cos(2 * np.pi * u2),
+                      np.sqrt(u1) * np.sin(2 * np.pi * u3),
+                      np.sqrt(u1) * np.cos(2 * np.pi * u3)])
+        w, x, y, z = q
+        out[i] = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                  [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                  [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+    return out
+
+
+class Field(NamedTuple):
+    origin: np.ndarray
+    shape: tuple
+    spacing: float
+    values: dict          # atomic number -> flat array over the lattice
+
+
+def element_fields(pocket: np.ndarray, z_pocket: list[int], spacing: float,
+                   elements=(6, 7, 8), pad: float = 4.0) -> Field:
+    """Single-atom energy on a REGULAR lattice, one array per element.
+
+    A molecular probe's energy is then the sum of its atoms' field values, which
+    is the GRID construction and what makes orientation sampling affordable: the
+    expensive part is paid once per element instead of once per (point,
+    orientation). Probe atoms land anywhere, including inside the protein, so the
+    lattice has to cover clashing positions too -- which is the mechanism that
+    rejects a bulky probe from a crevice, since every orientation then clashes.
+    """
+    lo = pocket.min(axis=0) - pad
+    hi = pocket.max(axis=0) + pad
+    shape = tuple(int(np.floor((hi[i] - lo[i]) / spacing)) + 1 for i in range(3))
+    axes = [lo[i] + np.arange(shape[i]) * spacing for i in range(3)]
+    pts = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    vals = {z: probe_energies(pts, pocket, z_pocket, z) for z in elements}
+    return Field(origin=lo, shape=shape, spacing=spacing, values=vals)
+
+
+def _lookup(field: Field, z: int, pos: np.ndarray) -> np.ndarray:
+    """Nearest-lattice-point field value; outside the lattice reads as zero."""
+    idx = np.rint((pos - field.origin) / field.spacing).astype(int)
+    nx, ny, nz = field.shape
+    inside = ((idx >= 0).all(axis=1) & (idx[:, 0] < nx)
+              & (idx[:, 1] < ny) & (idx[:, 2] < nz))
+    flat = np.zeros(len(pos))
+    ii = idx[inside]
+    flat[inside] = field.values[z][(ii[:, 0] * ny + ii[:, 1]) * nz + ii[:, 2]]
+    return flat
+
+
+def molecular_probe_energy(points: np.ndarray, field: Field, probe: list,
+                           rotations: np.ndarray) -> np.ndarray:
+    """Best energy over orientations for a rigid probe centred at each point.
+
+    A point where no orientation fits scores badly, because every orientation
+    puts an atom inside the protein and the repulsion term is in the field.
+    """
+    best = np.full(len(points), np.inf)
+    for R in rotations:
+        total = np.zeros(len(points))
+        for z, off in probe:
+            total += _lookup(field, z, points + (R @ np.asarray(off)))
+        best = np.minimum(best, total)
+    return best
+
+
 def site_score(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
                burial_far: float = 12.0, reach: float = 20.0,
-               density_radius: float = 8.0) -> np.ndarray:
+               density_radius: float = 8.0, probe: str | None = None,
+               n_orient: int = 12) -> np.ndarray:
     """Per-grid-point score for "a ligand binds here". Higher is better.
 
     Chosen by measurement rather than argument. Separating grid points within
@@ -201,7 +304,13 @@ def site_score(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
     burial = np.fromiter((len(q) for q in tree.query_ball_point(grid, burial_far)),
                          dtype=float, count=len(grid))
     enc = enclosure_fraction(grid, pocket, reach=reach, step=2.0)
-    e_probe = probe_energies(grid, pocket, z_pocket, 8)        # oxygen: polar probe
+    if probe:
+        # A rigid molecular probe, best orientation per point, via the field.
+        fld = element_fields(pocket, z_pocket, spacing=2.0)
+        e_probe = molecular_probe_energy(grid, fld, PROBE_MOLECULES[probe],
+                                         random_rotations(n_orient, seed=0))
+    else:
+        e_probe = probe_energies(grid, pocket, z_pocket, 8)     # oxygen: polar probe
     gtree = cKDTree(grid)
     density = np.fromiter((e_probe[q].sum() for q in gtree.query_ball_point(
         grid, density_radius)), dtype=float, count=len(grid))
@@ -296,6 +405,11 @@ def main(argv=None):
     ap.add_argument("--max-grid", type=int, default=60000,
                     help="cap on cavity points per structure; a whole protein "
                          "box is large and most of it is solvent")
+    ap.add_argument("--probe", choices=sorted(PROBE_MOLECULES), default=None,
+                    help="use a rigid molecular probe for the chemistry term "
+                         "instead of a single oxygen atom, best orientation per "
+                         "point. Default is the single atom, which measured no "
+                         "worse.")
     ap.add_argument("--hit", type=float, default=4.0,
                     help="a candidate site counts as a hit when it lands this "
                          "close to a ligand heavy atom")
@@ -361,7 +475,7 @@ def main(argv=None):
 
         # The measured detector: score every point, keep the best few percent,
         # and take the centre of the largest connected group of them.
-        sc = site_score(grid, pocket, z_pocket)
+        sc = site_score(grid, pocket, z_pocket, probe=args.probe)
         k_top = max(1, int(len(grid) * args.keep_frac))
         top = grid[np.argsort(-sc)[:k_top]]
         groups = cluster(top, args.link)
