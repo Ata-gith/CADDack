@@ -272,30 +272,47 @@ def molecular_probe_energy(points: np.ndarray, field: Field, probe: list,
 
 def site_score(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
                burial_far: float = 12.0, reach: float = 20.0,
-               density_radius: float = 8.0, probe: str | None = None,
+               density_radius: float = 8.0, probe: str | None = "benzene",
                n_orient: int = 12) -> np.ndarray:
     """Per-grid-point score for "a ligand binds here". Higher is better.
 
-    Chosen by measurement rather than argument. Separating grid points within
-    4 A of a crystal ligand from the rest, over 132,692 points on 25 whole
-    proteins, as AUC:
+    Three terms: how much protein sits within 12 A, how many directions are
+    walled off (LIGSITE's protein-solvent-protein idea, see enclosure_fraction),
+    and a probe-affinity term integrated over an 8 A neighbourhood. Each is
+    z-scored within the structure so proteins of different size compare.
 
-        burial12 + enc20 + density8      0.907   <- this
-        burial12 + enc20                 0.899
-        enclosure20 alone                0.898
-        burial12 alone                   0.887
-        probe_density8 alone             0.707
-        probe point energy alone         0.682
+    **The probe defaults to benzene, and the route to that is worth recording,
+    because the obvious screen pointed the wrong way.**
 
-    Two readings matter. Geometry carries almost all of it: how much protein sits
-    within 12 A, and how many directions are walled off. And the probe chemistry
-    helps only when INTEGRATED over a neighbourhood -- adding the point energy
-    instead drops the combination to 0.872, below geometry alone. A single
-    favourable point is a crevice; a neighbourhood of favourable points is a
-    pocket. That is the same lesson as ranking consensus sites by cluster size.
+    Features were first ranked by how well each separates grid points within 4 A
+    of a crystal ligand from the rest, as AUC over 94,146 points on 18 whole
+    proteins. Benzene came LAST of twelve at 0.551, behind every small probe
+    (0.66-0.71) and far behind geometry (0.857-0.862). Read naively that says
+    bulk is a liability.
 
-    Each term is z-scored within the structure, so proteins of different size
-    contribute comparably.
+    End to end on 60 whole proteins it is the opposite -- benzene is the best
+    probe on nearly every measure:
+
+        probe       median    <2A   top-1  top-3  top-5  top-10
+        single-O     6.57 A  0.30   0.417  0.600  0.717  0.817
+        methanol     6.13 A  0.33   0.433  0.650  0.717  0.833
+        benzene      3.95 A  0.43   0.517  0.667  0.717  0.917
+
+    The screen and the system disagree because they ask different questions. AUC
+    asks how well a feature labels INDIVIDUAL points across the whole structure.
+    This detector never labels points: it keeps the best few percent, clusters
+    them, and takes the largest cluster. Benzene is a poor pointwise classifier
+    that nevertheless concentrates its favourable points inside real pockets
+    rather than smearing them along every groove -- badly calibrated per point,
+    well shaped per region, and shape is what clustering consumes.
+
+    The lesson generalises past this script: screen a component with the metric
+    the system will actually apply to it, not with whichever proxy is cheap.
+
+    Geometry still carries most of the signal, and the chemistry term only helps
+    when integrated over a neighbourhood; adding a point energy instead drops the
+    combination below geometry alone. A favourable point is a crevice, a
+    neighbourhood of them is a pocket.
     """
     from hotspot_baselines import enclosure_fraction
     from scipy.spatial import cKDTree
@@ -405,11 +422,12 @@ def main(argv=None):
     ap.add_argument("--max-grid", type=int, default=60000,
                     help="cap on cavity points per structure; a whole protein "
                          "box is large and most of it is solvent")
-    ap.add_argument("--probe", choices=sorted(PROBE_MOLECULES), default=None,
-                    help="use a rigid molecular probe for the chemistry term "
-                         "instead of a single oxygen atom, best orientation per "
-                         "point. Default is the single atom, which measured no "
-                         "worse.")
+    ap.add_argument("--probe", choices=[*sorted(PROBE_MOLECULES), "atom"],
+                    default="benzene",
+                    help="rigid molecular probe for the chemistry term, best "
+                         "orientation per point; 'atom' uses a single oxygen "
+                         "instead. Benzene is the default because it measured "
+                         "best end to end -- see site_score.")
     ap.add_argument("--hit", type=float, default=4.0,
                     help="a candidate site counts as a hit when it lands this "
                          "close to a ligand heavy atom")
@@ -475,7 +493,8 @@ def main(argv=None):
 
         # The measured detector: score every point, keep the best few percent,
         # and take the centre of the largest connected group of them.
-        sc = site_score(grid, pocket, z_pocket, probe=args.probe)
+        sc = site_score(grid, pocket, z_pocket,
+                        probe=None if args.probe == "atom" else args.probe)
         k_top = max(1, int(len(grid) * args.keep_frac))
         top = grid[np.argsort(-sc)[:k_top]]
         groups = cluster(top, args.link)

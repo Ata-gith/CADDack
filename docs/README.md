@@ -460,18 +460,45 @@ On single-site distance the measured score reaches 6.57 Å median against the
 centroid's 9.50 and lands within 2 Å on 30% of proteins against the centroid's
 5%.
 
-**What this is and is not.** It is a usable first stage: two times in three the
-true pocket is among the top three candidates. It is not competitive with
-dedicated pocket finders, which report top-3 rates in the eighties on bound
-structures. Single-atom probes are the main suspect — FTMap uses sixteen whole
-organic molecules, which cannot fit in the small interior crevices that a lone
-carbon occupies happily.
+**A bulky probe does better, and the screen that said otherwise was the wrong
+instrument.** Single-atom probes were the suspect — FTMap uses sixteen whole
+organic molecules, and a lone carbon fits in interior crevices no fragment
+could. Rigid molecular probes were added to test that, and ranked by the same
+AUC screen benzene came **last of twelve features** at 0.551, behind every small
+probe and far behind geometry. Read naively, bulk is a liability.
+
+End to end it is the reverse. 60 whole proteins, benzene against the single
+oxygen atom and a two-atom methanol:
+
+| probe | median | <2 Å | top-1 | top-3 | top-5 | top-10 |
+|---|---|---|---|---|---|---|
+| single O atom | 6.57 Å | 0.30 | 0.417 | 0.600 | 0.717 | 0.817 |
+| methanol | 6.13 Å | 0.33 | 0.433 | 0.650 | 0.717 | 0.833 |
+| **benzene** | **3.95 Å** | **0.43** | **0.517** | **0.667** | 0.717 | **0.917** |
+
+Median distance falls by 40% and top-10 rises from 0.817 to 0.917. Benzene is
+now the default.
+
+The two measurements disagree because they ask different questions. AUC asks how
+well a feature labels *individual grid points* across a whole structure. This
+detector never labels points: it keeps the best few percent, clusters them, and
+takes the largest cluster. Benzene is a poor pointwise classifier that
+nevertheless concentrates its favourable points inside real pockets instead of
+smearing them along every groove — badly calibrated per point, well shaped per
+region, and shape is what clustering consumes. The screen was adopted precisely
+to stop guessing, and it pointed the wrong way; the lesson is to screen a
+component with the metric the system will apply to it.
+
+Even so, this is a usable first stage rather than a strong detector: two times
+in three the true pocket is among the top three candidates, against top-3 rates
+in the eighties for dedicated pocket finders on bound structures.
 
 Reproduce with
 
 ```bash
 python scripts/hotspot_baselines.py --data-dir /path/to/pdbbind
 python scripts/hotspot_map.py --data-dir /path/to/pdbbind --keep-frac 0.03
+python scripts/hotspot_map.py --data-dir /path/to/pdbbind --probe atom   # the single-atom arm
 ```
 
 ### Baselines a pocket-to-ligand generator must clear
