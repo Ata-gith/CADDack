@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Find pocket hotspots by probe mapping, and score them against the baselines.
+
+    python scripts/hotspot_map.py --data-dir /path/to/pdbbind [-n 200]
+
+The first step of a fragment-growing search: given a pocket and no ligand, where
+should the first fragment go? This is the classical functional-group mapping of
+GRID (1985) and MCSS (1991), with the ranking criterion FTMap introduced.
+
+**How it works.** A probe atom is placed at every point of the same cavity grid
+scripts/hotspot_baselines.py uses, and scored with `caddack.docking.scoring`'s
+Vina terms -- the one scorer in this project measured to rank clash-free poses
+(see "Ranking clash-free poses" in docs/README.md: pairwise accuracy 0.89-0.999,
+rho +0.66 against RMSD). Three probe elements give three interaction types that
+Vina distinguishes:
+
+    carbon    hydrophobic contact
+    oxygen    acceptor, and polar contact
+    nitrogen  donor, and polar contact
+
+**The ranking is consensus, not depth.** FTMap's finding is that a site's
+importance tracks how many chemically DISTINCT probes favour it, not how deep
+any one probe's well is, and that the probe-cluster count is what correlates
+with druggability. So each probe type's most favourable points are clustered
+separately, and sites are ranked by how many different types put a cluster
+there. A deep carbon-only well ranks below a shallower place all three like.
+
+That choice is the answer to "what makes a well good enough", which is otherwise
+an arbitrary energy threshold.
+
+**What is reported.** The same two measures as the baselines -- distance from
+the top site to the nearest ligand heavy atom, and the fraction of ligand atoms
+within --near of it -- so the comparison is like for like. The detector sees
+only receptor atoms; the ligand is used for scoring the answer and never for
+finding it.
+
+**--whole-protein is the honest setting, and the default.** PDBbind's
+`_pocket.pdb` is carved out around its own ligand, which hands a detector most of
+the answer: on those files the most buried cavity point alone lands within 2 A of
+the ligand 98% of the time and a median 0.89 A away (scripts/hotspot_baselines.py,
+250 complexes). Nothing can show skill against a baseline that strong, because
+the task has already been solved by the file format. Reading `_protein.pdb`
+instead makes the detector search the entire structure and find the site itself,
+which is the problem a de novo pipeline actually faces. Pass --pocket-only to
+reproduce the leak-bound numbers for comparison.
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from hotspot_baselines import (  # noqa: E402
+    cavity_grid,
+    coverage,
+    load_pool,
+    nearest_dist,
+)
+
+# One atom each, chosen so Vina's element gating separates them: carbon scores
+# through the hydrophobic term, nitrogen and oxygen through hbond.
+PROBES = {"C": 6, "N": 7, "O": 8}
+
+
+def receptor_atoms(data_dir: pathlib.Path, pdb_id: str):
+    """Every heavy atom of the full protein, from <pdb_id>_protein.pdb.
+
+    Waters are dropped: they are displaceable, and a probe sitting where a water
+    sits is a hit rather than a clash.
+    """
+    from caddack.gnn.geometry import parse_pdb_atoms
+
+    f = data_dir / "v2015" / pdb_id / f"{pdb_id}_protein.pdb"
+    atoms = [a for a in parse_pdb_atoms(f)
+             if a.atomic_num and a.atomic_num > 1 and a.resname not in ("HOH", "WAT")]
+    if not atoms:
+        return None, None
+    xyz = np.array([(a.x, a.y, a.z) for a in atoms], float)
+    return xyz, [a.atomic_num for a in atoms]
+
+
+def probe_energies(grid: np.ndarray, pocket: np.ndarray,
+                   z_pocket: list[int], z_probe: int) -> np.ndarray:
+    """Vina interaction energy of a single probe atom at each grid point.
+
+    Vectorised over the grid via a KD-tree, because calling vina_terms once per
+    point is far too slow for a whole-protein search: tens of thousands of points
+    against thousands of atoms. Checked against the scalar implementation in
+    tests/test_hotspot_map.py, which is what makes this safe to use -- the terms
+    and radii are read from caddack.docking.scoring rather than restated.
+    """
+    from scipy.spatial import cKDTree
+
+    from caddack.docking.scoring import (
+        _BOND_CUTOFF,
+        _PAIR_CUTOFF,
+        _POLAR,
+        WEIGHTS,
+        _hydrophobic_mask,
+        _radii,
+    )
+
+    zp = np.asarray(z_pocket, dtype=int)
+    r_poc = _radii(zp)
+    r_probe = float(_radii(np.array([z_probe]))[0])
+    # Hydrophobic typing needs the pocket's own bonding, so it is computed on the
+    # receptor alone; a lone probe atom has no neighbours to disqualify it.
+    hydro_poc = _hydrophobic_mask(zp, pocket)
+    polar_poc = np.isin(zp, list(_POLAR))
+    probe_polar = bool(np.isin([z_probe], list(_POLAR))[0])
+    probe_hydro_base = bool(_hydrophobic_mask(np.array([z_probe]),
+                                              np.zeros((1, 3)))[0])
+
+    tree = cKDTree(pocket)
+    out = np.zeros(len(grid))
+    for i, neigh in enumerate(tree.query_ball_point(grid, _PAIR_CUTOFF)):
+        if not neigh:
+            continue
+        j = np.fromiter(neigh, dtype=int)
+        rr = np.linalg.norm(pocket[j] - grid[i], axis=1)
+        d = rr - (r_probe + r_poc[j])
+        g1 = np.exp(-((d / 0.5) ** 2)).sum()
+        g2 = np.exp(-(((d - 3.0) / 2.0) ** 2)).sum()
+        rep = (np.where(d < 0, d, 0.0) ** 2).sum()
+        # A carbon probe within a bond length of a pocket N/O is not hydrophobic,
+        # which is how _hydrophobic_mask types it when the probe is part of the
+        # system. An N/O probe is never hydrophobic, so this only binds for C.
+        probe_hydro = probe_hydro_base and not (
+            (rr < _BOND_CUTOFF) & polar_poc[j]).any()
+        hyd = (np.clip(1.5 - d, 0.0, 1.0)[hydro_poc[j]].sum()
+               if probe_hydro else 0.0)
+        hb = (np.clip(-d / 0.7, 0.0, 1.0)[polar_poc[j]].sum()
+              if probe_polar else 0.0)
+        out[i] = (WEIGHTS["gauss1"] * g1 + WEIGHTS["gauss2"] * g2
+                  + WEIGHTS["repulsion"] * rep + WEIGHTS["hydrophobic"] * hyd
+                  + WEIGHTS["hbond"] * hb)
+    return out
+
+
+def cluster(points: np.ndarray, link: float) -> list[np.ndarray]:
+    """Single-linkage clusters of grid points, by index groups."""
+    if not len(points):
+        return []
+    parent = list(range(len(points)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    d = np.linalg.norm(points[:, None, :] - points[None, :, :], axis=-1)
+    for i, j in zip(*np.where(d <= link)):
+        if i < j:
+            a, b = find(i), find(j)
+            if a != b:
+                parent[a] = b
+    groups: dict = {}
+    for i in range(len(points)):
+        groups.setdefault(find(i), []).append(i)
+    return [points[np.array(v)] for v in groups.values()]
+
+
+def consensus_sites(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
+                    keep_frac: float, link: float, merge: float):
+    """Rank cavity sites by how many distinct probe types favour them.
+
+    Returns a list of (centre, n_probe_types, mean_energy), best first.
+    """
+    per_type = {}
+    for sym, z in PROBES.items():
+        e = probe_energies(grid, pocket, z_pocket, z)
+        k = max(1, int(len(grid) * keep_frac))
+        best = np.argsort(e)[:k]                       # most favourable, lower is better
+        per_type[sym] = [(c, float(e[best].mean()))
+                         for c in cluster(grid[best], link)]
+
+    # A consensus site is a place where clusters of different types overlap.
+    centres = [(c.mean(axis=0), sym, en)
+               for sym, cl in per_type.items() for c, en in cl]
+    used, sites = set(), []
+    for i, (ci, _si, _ei) in enumerate(centres):
+        if i in used:
+            continue
+        members = [i]
+        for j in range(i + 1, len(centres)):
+            if j not in used and np.linalg.norm(centres[j][0] - ci) <= merge:
+                members.append(j)
+        used.update(members)
+        types = {centres[m][1] for m in members}
+        pts = np.stack([centres[m][0] for m in members])
+        sites.append((pts.mean(axis=0), len(types),
+                      float(np.mean([centres[m][2] for m in members]))))
+    # FTMap's criterion: more distinct probe types first, energy only to break ties.
+    sites.sort(key=lambda s: (-s[1], s[2]))
+    return sites
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data-dir", type=pathlib.Path,
+                    default=pathlib.Path("/home/user/pdbbind"))
+    ap.add_argument("-n", "--n-complexes", type=int, default=100)
+    ap.add_argument("--spacing", type=float, default=1.2)
+    ap.add_argument("--clash", type=float, default=2.6)
+    ap.add_argument("--burial-radius", type=float, default=8.0)
+    ap.add_argument("--min-burial", type=int, default=25)
+    ap.add_argument("--near", type=float, default=3.0)
+    ap.add_argument("--keep-frac", type=float, default=0.05,
+                    help="fraction of grid points kept per probe type")
+    ap.add_argument("--link", type=float, default=2.0,
+                    help="single-linkage distance within one probe type")
+    ap.add_argument("--merge", type=float, default=3.0,
+                    help="distance at which clusters of different types are "
+                         "called the same consensus site")
+    ap.add_argument("--pocket-only", action="store_true",
+                    help="search PDBbind's pre-carved _pocket.pdb instead of the "
+                         "full protein. Reproduces the leak-bound numbers: those "
+                         "pockets are cut around their own ligand.")
+    ap.add_argument("--max-grid", type=int, default=60000,
+                    help="cap on cavity points per structure; a whole protein "
+                         "box is large and most of it is solvent")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    pool = load_pool(args.data_dir, args.n_complexes, args.seed)
+    rng = np.random.default_rng(args.seed)
+    where = "pre-carved pocket (LEAK-BOUND)" if args.pocket_only else "whole protein"
+    print(f"{len(pool)} complexes sampled at random from the refined set")
+    print(f"searching: {where}")
+    print(f"probes: {', '.join(PROBES)}  |  grid {args.spacing} A  |  "
+          f"keep {args.keep_frac:.0%} per type")
+
+    # Every predictor chooses from the SAME cavity grid, in the same run, so the
+    # comparison cannot drift on grid settings the way two scripts would.
+    order = ["consensus", "energy-only", "buried", "centroid", "random", "deep"]
+    res = {k: {"dist": [], "cover": []} for k in order}
+    ntypes, nsites, skipped = [], [], 0
+
+    for e in pool:
+        g = e.geo
+        p = np.asarray(g.positions, float)
+        z = list(g.atomic_nums)
+        nlig = int(g.n_ligand)
+        lig = p[:nlig]
+        if args.pocket_only:
+            pocket, z_pocket = p[nlig:], z[nlig:]
+        else:
+            pocket, z_pocket = receptor_atoms(args.data_dir, e.pdb_id)
+            if pocket is None:
+                skipped += 1
+                continue
+        grid = cavity_grid(pocket, args.spacing, args.clash,
+                           args.burial_radius, args.min_burial)
+        if len(grid) < 10:
+            skipped += 1
+            continue
+        if len(grid) > args.max_grid:
+            # Keep the most buried points: a probe cannot help in open solvent,
+            # and this is a cap on cost, not a choice about where the site is.
+            nb = np.empty(len(grid), dtype=int)
+            for sidx in range(0, len(grid), 4096):
+                dd = np.linalg.norm(grid[sidx:sidx + 4096, None, :]
+                                    - pocket[None, :, :], axis=-1)
+                nb[sidx:sidx + 4096] = (dd <= args.burial_radius).sum(axis=1)
+            grid = grid[np.argsort(-nb)[:args.max_grid]]
+        sites = consensus_sites(grid, pocket, z_pocket, args.keep_frac,
+                                args.link, args.merge)
+        if not sites:
+            skipped += 1
+            continue
+        nsites.append(len(sites))
+        ntypes.append(sites[0][1])
+
+        # The comparison that isolates the consensus criterion: same sites,
+        # ranked by energy alone.
+        by_energy = sorted(sites, key=lambda s: s[2])
+
+        # The geometric baselines, on this same grid.
+        from scipy.spatial import cKDTree
+        tr = cKDTree(pocket)
+        nearest, _ = tr.query(grid, k=1)
+        nb = np.fromiter((len(q) for q in tr.query_ball_point(grid, args.burial_radius)),
+                         dtype=int, count=len(grid))
+
+        for key, pt in (("consensus", sites[0][0]),
+                        ("energy-only", by_energy[0][0]),
+                        ("buried", grid[int(np.argmax(nb))]),
+                        ("centroid", pocket.mean(axis=0)),
+                        ("random", grid[rng.integers(len(grid))]),
+                        ("deep", grid[int(np.argmax(nearest))])):
+            res[key]["dist"].append(nearest_dist(pt, lig))
+            res[key]["cover"].append(coverage(pt, lig, args.near))
+
+    n = len(nsites)
+    if not n:
+        raise SystemExit("no complex produced a site; loosen the grid settings")
+    print(f"  {n} scored, {skipped} skipped")
+    print(f"  consensus sites per pocket: median {int(np.median(nsites))}; "
+          f"top site agreed by {np.mean(ntypes):.2f} of {len(PROBES)} probe types")
+    print(f"\n{'predictor':<14}{'dist to ligand (A)':>26}"
+          f"{'coverage within ' + str(args.near) + ' A':>26}")
+    print(f"{'':<14}{'median':>10}{'mean':>8}{'<2A':>8}{'median':>12}{'mean':>8}")
+    for k in order:
+        d, c = np.array(res[k]["dist"]), np.array(res[k]["cover"])
+        print(f"{k:<14}{np.median(d):>10.2f}{d.mean():>8.2f}{(d < 2).mean():>8.2f}"
+              f"{np.median(c):>12.2f}{c.mean():>8.2f}")
+    print("\n'random' is the floor. 'buried' and 'centroid' are what a probe map has\n"
+          "to beat: on a pre-carved pocket they are nearly unbeatable, which is why\n"
+          "the whole protein is the default here.")
+
+
+if __name__ == "__main__":
+    main()

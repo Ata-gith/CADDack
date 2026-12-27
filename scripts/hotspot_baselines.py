@@ -60,14 +60,17 @@ def cavity_grid(pocket: np.ndarray, spacing: float, clash: float,
     g = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
     if not len(g):
         return g
-    # Chunked so a large box does not allocate a huge pairwise matrix.
-    keep = np.zeros(len(g), dtype=bool)
-    for s in range(0, len(g), 4096):
-        chunk = g[s:s + 4096]
-        d = np.linalg.norm(chunk[:, None, :] - pocket[None, :, :], axis=-1)
-        keep[s:s + 4096] = ((d.min(axis=1) >= clash)
-                            & ((d <= burial_radius).sum(axis=1) >= min_burial))
-    return g[keep]
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pocket)
+    nearest, _ = tree.query(g, k=1)
+    cand = np.flatnonzero(nearest >= clash)
+    if not len(cand):
+        return g[:0]
+    counts = np.fromiter(
+        (len(n) for n in tree.query_ball_point(g[cand], burial_radius)),
+        dtype=int, count=len(cand))
+    return g[cand[counts >= min_burial]]
 
 
 def nearest_dist(point: np.ndarray, lig: np.ndarray) -> float:
