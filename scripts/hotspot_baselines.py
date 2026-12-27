@@ -73,6 +73,44 @@ def cavity_grid(pocket: np.ndarray, spacing: float, clash: float,
     return g[cand[counts >= min_burial]]
 
 
+def enclosure_fraction(grid: np.ndarray, pocket: np.ndarray, *,
+                       reach: float = 12.0, step: float = 1.5,
+                       block: float = 2.4) -> np.ndarray:
+    """Fraction of directions in which a grid point is walled in by protein.
+
+    The problem this solves: a probe atom fits anywhere, so burial alone sends a
+    whole-protein search into interior crevices -- the most enclosed points in a
+    structure are inside its core, not in its binding site. Burial cannot tell
+    the two apart because both are surrounded.
+
+    Direction can. This is LIGSITE's protein-solvent-protein idea: cast rays from
+    the point and ask how many escape. A buried core point has every ray blocked.
+    A surface point has almost none blocked. A pocket is in between -- enclosed
+    enough to hold a ligand, open enough to let one in.
+
+    14 rays (6 axes + 8 diagonals), marched to ``reach`` in ``step`` increments,
+    a ray counting as blocked when any protein atom comes within ``block``.
+    """
+    from scipy.spatial import cKDTree
+
+    dirs = np.array([d for d in np.ndindex(3, 3, 3)], float) - 1.0
+    dirs = dirs[(np.abs(dirs).sum(axis=1) == 1) | (np.abs(dirs).sum(axis=1) == 3)]
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    steps = np.arange(step, reach + 1e-9, step)
+
+    tree = cKDTree(pocket)
+    out = np.empty(len(grid))
+    # Chunked over grid points: the probe array is n_points x n_dirs x n_steps.
+    chunk = max(1, int(4e6 // (len(dirs) * len(steps))))
+    for s0 in range(0, len(grid), chunk):
+        g = grid[s0:s0 + chunk]
+        pts = (g[:, None, None, :] + dirs[None, :, None, :] * steps[None, None, :, None])
+        d, _ = tree.query(pts.reshape(-1, 3), k=1)
+        hit = (d.reshape(len(g), len(dirs), len(steps)) <= block).any(axis=2)
+        out[s0:s0 + chunk] = hit.mean(axis=1)
+    return out
+
+
 def nearest_dist(point: np.ndarray, lig: np.ndarray) -> float:
     return float(np.linalg.norm(lig - point[None, :], axis=1).min())
 

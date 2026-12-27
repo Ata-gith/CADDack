@@ -168,6 +168,50 @@ def cluster(points: np.ndarray, link: float) -> list[np.ndarray]:
     return [points[np.array(v)] for v in groups.values()]
 
 
+def site_score(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
+               burial_far: float = 12.0, reach: float = 20.0,
+               density_radius: float = 8.0) -> np.ndarray:
+    """Per-grid-point score for "a ligand binds here". Higher is better.
+
+    Chosen by measurement rather than argument. Separating grid points within
+    4 A of a crystal ligand from the rest, over 132,692 points on 25 whole
+    proteins, as AUC:
+
+        burial12 + enc20 + density8      0.907   <- this
+        burial12 + enc20                 0.899
+        enclosure20 alone                0.898
+        burial12 alone                   0.887
+        probe_density8 alone             0.707
+        probe point energy alone         0.682
+
+    Two readings matter. Geometry carries almost all of it: how much protein sits
+    within 12 A, and how many directions are walled off. And the probe chemistry
+    helps only when INTEGRATED over a neighbourhood -- adding the point energy
+    instead drops the combination to 0.872, below geometry alone. A single
+    favourable point is a crevice; a neighbourhood of favourable points is a
+    pocket. That is the same lesson as ranking consensus sites by cluster size.
+
+    Each term is z-scored within the structure, so proteins of different size
+    contribute comparably.
+    """
+    from hotspot_baselines import enclosure_fraction
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pocket)
+    burial = np.fromiter((len(q) for q in tree.query_ball_point(grid, burial_far)),
+                         dtype=float, count=len(grid))
+    enc = enclosure_fraction(grid, pocket, reach=reach, step=2.0)
+    e_probe = probe_energies(grid, pocket, z_pocket, 8)        # oxygen: polar probe
+    gtree = cKDTree(grid)
+    density = np.fromiter((e_probe[q].sum() for q in gtree.query_ball_point(
+        grid, density_radius)), dtype=float, count=len(grid))
+
+    def z(v):
+        return (v - v.mean()) / (v.std() + 1e-9)
+
+    return z(burial) + z(enc) + z(-density)
+
+
 def consensus_sites(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
                     keep_frac: float, link: float, merge: float):
     """Rank cavity sites by how many distinct probe types favour them.
@@ -263,7 +307,8 @@ def main(argv=None):
 
     # Every predictor chooses from the SAME cavity grid, in the same run, so the
     # comparison cannot drift on grid settings the way two scripts would.
-    order = [*(f"rank:{k}" for k in RANKERS),
+    order = ["score:largest", "score:best-point",
+             *(f"rank:{k}" for k in RANKERS),
              "buried", "centroid", "random", "deep"]
     res = {k: {"dist": [], "cover": []} for k in order}
     ntypes, nsites, skipped = [], [], 0
@@ -307,6 +352,16 @@ def main(argv=None):
         # difference between them is the criterion and nothing else.
         picked = {f"rank:{k}": min(sites, key=fn).centre
                   for k, fn in RANKERS.items()}
+
+        # The measured detector: score every point, keep the best few percent,
+        # and take the centre of the largest connected group of them.
+        sc = site_score(grid, pocket, z_pocket)
+        k_top = max(1, int(len(grid) * args.keep_frac))
+        top = grid[np.argsort(-sc)[:k_top]]
+        groups = cluster(top, args.link)
+        picked["score:largest"] = max(groups, key=len).mean(axis=0)
+        # And the single best point, to show whether clustering earns its place.
+        picked["score:best-point"] = grid[int(np.argmax(sc))]
 
         # The geometric baselines, on this same grid.
         from scipy.spatial import cKDTree
