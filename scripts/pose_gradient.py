@@ -143,6 +143,14 @@ def spearman(a: np.ndarray, b: np.ndarray) -> float:
     return float((ra @ rb) / np.sqrt((ra @ ra) * (rb @ rb)))
 
 
+_SYMBOL_Z = {
+    "H": 1, "C": 6, "N": 7, "O": 8, "F": 9, "Na": 11, "Mg": 12, "P": 15,
+    "S": 16, "Cl": 17, "K": 19, "Ca": 20, "Mn": 25, "Fe": 26, "Co": 27,
+    "Ni": 28, "Cu": 29, "Zn": 30, "As": 33, "Se": 34, "Br": 35, "Cd": 48,
+    "I": 53, "Hg": 80,
+}
+
+
 def load_complexes(data_dir: pathlib.Path | None, limit: int):
     """Crystal complexes as (id, z, xyz, n_ligand, smiles).
 
@@ -174,8 +182,10 @@ def load_complexes(data_dir: pathlib.Path | None, limit: int):
                 continue
             seen.add(pid)
             xyz = np.asarray(s["xyz"], float).reshape(-1, 3)
-            out.append((pid, list(s["elements"]), xyz, int(s["n_ligand"]),
-                        s["smiles"]))
+            # The bundles store element symbols for the 3D viewer; the feature
+            # code wants atomic numbers.
+            z = [_SYMBOL_Z.get(str(e).strip().capitalize(), 6) for e in s["elements"]]
+            out.append((pid, z, xyz, int(s["n_ligand"]), s["smiles"]))
     print(f"source: shipped demo bundles ({len(out)} complexes with coordinates)")
     return out[:limit] if limit else out
 
