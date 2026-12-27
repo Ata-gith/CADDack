@@ -97,6 +97,8 @@ earlier still counts:
 | `pocket_groups.py` | where chance tops out on pocket-residue Jaccard, which is what makes the protein groups defensible |
 | `pose_ranking.py` | whether the forest or Vina's terms can rank a pose, with a control that separates clash detection from binding-mode ranking |
 | `pose_gradient.py` | whether any scorer here ranks CLASH-FREE poses, the go/no-go test for fragment growing, with its criterion fixed before the first run |
+| `hotspot_baselines.py` | what trivial predictors already achieve at locating a binding site, and the pocket-carving leak that makes PDBbind pockets untestable |
+| `hotspot_map.py` | probe mapping with a measured ranking score, evaluated top-k on whole proteins |
 | `benchmark_molnet.py` | the 2D GNNs on MoleculeNet, under either split |
 | `dataset_size.py` | how much of the error is the amount of data |
 | `ensemble_fusion.py` / `ensemble_eval.py` | whether an ensemble of networks beats one |
@@ -393,6 +395,84 @@ half again what this section reported before the clustering was fixed.
 Reproduce the forest arms with `scripts/protein_split.py [threshold]`, and the
 threshold itself with `scripts/pocket_groups.py --data-dir <dir>`, which samples
 random pocket pairs and reports where chance tops out before grouping anything.
+
+### Finding the pocket: hotspot detection on whole proteins
+
+Step one of a fragment-growing search. Given a receptor and no ligand, where
+should the first fragment go?
+
+**PDBbind's pockets cannot test this.** `_pocket.pdb` is carved around its own
+ligand, and at the grid settings used here its cavity grid has a median of 31
+points, all where the ligand was — so a *random* grid point lands within 2 Å of
+the ligand on 67% of complexes and a median 1.47 Å away. Nothing can show skill
+against that. Every number below is from `_protein.pdb`, the whole structure,
+where the detector has to find the site itself.
+
+**The ranking criterion, measured rather than argued.** Three versions were
+built. Ranking consensus sites by how many distinct probe types agree — how
+FTMap is usually described — reached 16.74 Å median distance to the nearest
+ligand atom, no better than chance. Ranking by cluster *size*, which is what its
+consensus clusters are actually ordered by, reached 11.36 Å. Neither beat the
+protein centroid at 9.50 Å.
+
+So the features were measured directly: how well does each separate grid points
+within 4 Å of the crystal ligand from the rest, over 132,692 points on 25 whole
+proteins?
+
+| score | AUC |
+|---|---|
+| **burial₁₂ + enclosure₂₀ + probe density₈** | **0.907** |
+| burial₁₂ + enclosure₂₀ | 0.899 |
+| enclosure₂₀ alone | 0.898 |
+| burial₁₂ alone | 0.887 |
+| probe density₈ alone | 0.707 |
+| probe point energy alone | 0.682 |
+
+Two readings, both against the version built first. **Geometry carries almost
+all of it** — how much protein sits within 12 Å and how many directions are
+walled off reach 0.899 between them, while probe chemistry manages 0.68 alone.
+And **the chemistry helps only integrated over a neighbourhood**: adding the
+point energy to geometry *drops* the combination to 0.872, below geometry alone,
+while adding the neighbourhood sum raises it to 0.907. A favourable point is a
+crevice; a neighbourhood of them is a pocket. The same lesson as cluster size.
+
+`enclosure_fraction` is LIGSITE's protein-solvent-protein idea: cast 14 rays and
+count how many escape. Burial alone cannot separate a binding site from the
+protein core, because both are surrounded; direction can, since a core point has
+every ray blocked and a surface point almost none.
+
+**Where it lands.** 60 whole proteins, a candidate counting as a hit within 4 Å
+of a ligand heavy atom:
+
+| | top-1 | top-3 | top-5 | top-10 |
+|---|---|---|---|---|
+| **keep 3% of points** | **0.417** | **0.600** | **0.717** | **0.817** |
+| keep 8% of points | 0.350 | 0.533 | 0.650 | 0.733 |
+
+Top-k is the right measure: a protein has several pockets and the ligand sits in
+one, so demanding the largest cluster be that one penalises a detector that
+offers it third — and a growing pipeline can start a fragment in each candidate
+and rank at the end. Keeping fewer points is better; widening the net from 3% to
+8% costs about 7 points at every k, because it merges distinct pockets into one
+sprawling cluster.
+
+On single-site distance the measured score reaches 6.57 Å median against the
+centroid's 9.50 and lands within 2 Å on 30% of proteins against the centroid's
+5%.
+
+**What this is and is not.** It is a usable first stage: two times in three the
+true pocket is among the top three candidates. It is not competitive with
+dedicated pocket finders, which report top-3 rates in the eighties on bound
+structures. Single-atom probes are the main suspect — FTMap uses sixteen whole
+organic molecules, which cannot fit in the small interior crevices that a lone
+carbon occupies happily.
+
+Reproduce with
+
+```bash
+python scripts/hotspot_baselines.py --data-dir /path/to/pdbbind
+python scripts/hotspot_map.py --data-dir /path/to/pdbbind --keep-frac 0.03
+```
 
 ### Baselines a pocket-to-ligand generator must clear
 
