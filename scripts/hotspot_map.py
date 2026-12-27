@@ -261,6 +261,8 @@ class Site(NamedTuple):
 # can be measured rather than argued about. "types" is what FTMap says in
 # summary -- how many distinct probes agree. "size" is what its consensus
 # clusters are actually ordered by. "energy" is the naive choice.
+TOPK = (1, 3, 5, 10)
+
 RANKERS = {
     "types": lambda s: (-s.n_types, s.energy),
     "size": lambda s: (-s.size, s.energy),
@@ -294,6 +296,9 @@ def main(argv=None):
     ap.add_argument("--max-grid", type=int, default=60000,
                     help="cap on cavity points per structure; a whole protein "
                          "box is large and most of it is solvent")
+    ap.add_argument("--hit", type=float, default=4.0,
+                    help="a candidate site counts as a hit when it lands this "
+                         "close to a ligand heavy atom")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
 
@@ -307,6 +312,7 @@ def main(argv=None):
 
     # Every predictor chooses from the SAME cavity grid, in the same run, so the
     # comparison cannot drift on grid settings the way two scripts would.
+    topk_hits, topk_n = {}, 0
     order = ["score:largest", "score:best-point",
              *(f"rank:{k}" for k in RANKERS),
              "buried", "centroid", "random", "deep"]
@@ -359,9 +365,20 @@ def main(argv=None):
         k_top = max(1, int(len(grid) * args.keep_frac))
         top = grid[np.argsort(-sc)[:k_top]]
         groups = cluster(top, args.link)
-        picked["score:largest"] = max(groups, key=len).mean(axis=0)
+        ranked = sorted(groups, key=len, reverse=True)
+        picked["score:largest"] = ranked[0].mean(axis=0)
         # And the single best point, to show whether clustering earns its place.
         picked["score:best-point"] = grid[int(np.argmax(sc))]
+
+        # Top-k, which is how pocket finders are actually scored: a protein has
+        # several pockets and the ligand sits in one, so insisting the largest
+        # cluster be that one understates a detector that offers it third. A de
+        # novo pipeline can grow a fragment in each candidate and rank at the end.
+        for kk in TOPK:
+            hit = any(nearest_dist(c.mean(axis=0), lig) < args.hit
+                      for c in ranked[:kk])
+            topk_hits[kk] = topk_hits.get(kk, 0) + int(hit)
+        topk_n += 1
 
         # The geometric baselines, on this same grid.
         from scipy.spatial import cKDTree
@@ -391,6 +408,12 @@ def main(argv=None):
         d, c = np.array(res[k]["dist"]), np.array(res[k]["cover"])
         print(f"{k:<18}{np.median(d):>10.2f}{d.mean():>8.2f}{(d < 2).mean():>8.2f}"
               f"{np.median(c):>12.2f}{c.mean():>8.2f}")
+    if topk_n:
+        print(f"\ntop-k: a candidate within {args.hit} A of the ligand, over "
+              f"{topk_n} proteins")
+        for kk in TOPK:
+            print(f"  best of top {kk:<2}  {topk_hits.get(kk, 0) / topk_n:.3f}")
+
     print("\n'random' is the floor. 'buried' and 'centroid' are what a probe map has\n"
           "to beat: on a pre-carved pocket they are nearly unbeatable, which is why\n"
           "the whole protein is the default here.")
