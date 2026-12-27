@@ -24,8 +24,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 rdkit_available = importlib.util.find_spec("rdkit") is not None
 
-from caddack.docking.scoring import vina_terms  # noqa: E402
 from hotspot_map import PROBES, probe_energies  # noqa: E402
+
+from caddack.docking.scoring import vina_terms  # noqa: E402
 
 
 def _receptor(seed: int, n: int = 60):
