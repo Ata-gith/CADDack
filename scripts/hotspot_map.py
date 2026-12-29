@@ -307,8 +307,11 @@ def cluster_centre(idx: np.ndarray, points: np.ndarray, scores: np.ndarray,
 
     "mean" is the plain centroid, which for a long or curved pocket can land
     outside it -- between two lobes rather than in either. "best" returns the
-    highest-scoring member, which is always a real cavity point. "weighted"
-    pulls the centroid toward the favourable end.
+    highest-scoring member, and measured WORST of the three: top-3 0.600 against
+    0.725 for the plain centroid, because the single best point sits in whatever
+    narrow crevice scores highest rather than in the body of the pocket.
+    Averaging is doing real work. "weighted" pulls the centroid toward the
+    favourable end and was marginally best at top-3 0.750.
     """
     if how == "best":
         return points[idx[int(np.argmax(scores[idx]))]]
@@ -320,7 +323,15 @@ def cluster_centre(idx: np.ndarray, points: np.ndarray, scores: np.ndarray,
 
 def rank_clusters(groups: list[np.ndarray], scores: np.ndarray,
                   how: str) -> list[np.ndarray]:
-    """Order clusters best first. Size alone ignores how good the points are."""
+    """Order clusters best first.
+
+    Measured on 40 whole proteins: "size" and "score" are indistinguishable
+    (top-3 0.725 against 0.725), while "mean-score" collapses to top-3 0.050 --
+    barely above nothing. The reason is worth keeping: a cluster's mean score is
+    maximised by a cluster of ONE, the single best point, so mean-score
+    systematically picks singletons over pockets. Volume is not a tie-breaker in
+    this detector; it is most of the signal.
+    """
     if how == "score":
         return sorted(groups, key=lambda g: -scores[g].sum())
     if how == "mean-score":
