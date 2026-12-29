@@ -177,6 +177,9 @@ checked rather than the working tree.
 
 - **[`docs/README.md`](docs/README.md)** — how the browser demos work, and why feature
   parity between Python and RDKit.js is load-bearing.
+- **[`docs/hotspot_math.md`](docs/hotspot_math.md)** — the hotspot scorer end to end:
+  Vina's five terms, the GRID field construction, the three components of the site
+  score, and a stage-by-stage walkthrough on one real pocket.
 - **[`docs/elbo_math.pdf`](docs/elbo_math.pdf)** — the ELBO objective end to end: what
   enters it and how it is minimised.
 - **[`docs/caddack_gnn_math.pdf`](docs/caddack_gnn_math.pdf)** — full layer mathematics
