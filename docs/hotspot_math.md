@@ -75,7 +75,14 @@ a crevice; a neighbourhood of favourable points is a pocket.
 ## 4. Candidates
 
 Keep the top 3% of points by $S$, single-link them at 1.1 × the grid spacing,
-and order the clusters by size. Each cluster's centroid is one candidate site.
+and order the clusters by size. Each cluster is reduced to one point by a
+score-weighted centroid, $\sum_i w_i \mathbf{x}_i / \sum_i w_i$ with
+$w_i = S_i - \min_j S_j$.
+
+That weighting only pays at a fine grid. On 80 proteins it is worth 0.063 on
+top-3 at 1.5 Å spacing and nothing at all at 2.0 Å, where every difference from
+a plain centroid is one protein — a weighted mean needs enough points per
+cluster for the weights to resolve anything.
 
 Three alternatives were measured and are worse. Ranking by *mean* score collapses
 to top-3 0.050, because a cluster's mean is maximised by a cluster of one.
@@ -151,8 +158,8 @@ so there is no model to load and no data to supply beyond the structure itself.
 
 ## 7. Where it stands
 
-Roughly **top-3 0.70, top-10 0.90** on whole proteins, against about 0.90 at
-top-3 for dedicated pocket finders. Reproduce with
+On 80 whole proteins: **top-1 0.500, top-3 0.725, top-5 0.800, top-10 0.875**,
+against about 0.90 at top-3 for dedicated pocket finders. Reproduce with
 
 ```bash
 python scripts/hotspot_map.py --data-dir /path/to/pdbbind

@@ -57,9 +57,9 @@ def read_receptor(path: pathlib.Path, keep_hetatm: bool = False):
     return xyz, [a.atomic_num for a in atoms]
 
 
-def find_sites(xyz, z, *, spacing=2.0, clash=2.8, burial_radius=8.0,
+def find_sites(xyz, z, *, spacing=1.5, clash=2.8, burial_radius=8.0,
                min_burial=10, keep_frac=0.03, link_scale=1.1, probe="benzene",
-               centre="mean", rank="size", max_grid=60000):
+               centre="weighted", rank="size", max_grid=60000):
     """Ranked candidate sites: list of (centre, n_points, summed score)."""
     grid = cavity_grid(xyz, spacing, clash, burial_radius, min_burial)
     if len(grid) < 10:
@@ -99,11 +99,12 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=5, help="sites to report")
     ap.add_argument("--out", type=pathlib.Path, default=None,
                     help="write site centres as a PDB of dummy atoms")
-    ap.add_argument("--spacing", type=float, default=2.0)
+    ap.add_argument("--spacing", type=float, default=1.5)
     ap.add_argument("--keep-frac", type=float, default=0.03)
     ap.add_argument("--probe", default="benzene",
                     help="benzene, ethanol, methanol, formamide, water, or atom")
-    ap.add_argument("--centre", choices=["mean", "best", "weighted"], default="mean")
+    ap.add_argument("--centre", choices=["mean", "best", "weighted"],
+                    default="weighted")
     ap.add_argument("--keep-hetatm", action="store_true",
                     help="include HETATM records; off by default so a bound "
                          "ligand does not reveal its own site")

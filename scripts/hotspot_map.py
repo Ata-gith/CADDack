@@ -472,7 +472,7 @@ def main(argv=None):
     ap.add_argument("--data-dir", type=pathlib.Path,
                     default=pathlib.Path("/home/user/pdbbind"))
     ap.add_argument("-n", "--n-complexes", type=int, default=100)
-    ap.add_argument("--spacing", type=float, default=1.2)
+    ap.add_argument("--spacing", type=float, default=1.5)
     ap.add_argument("--clash", type=float, default=2.6)
     ap.add_argument("--burial-radius", type=float, default=8.0)
     ap.add_argument("--min-burial", type=int, default=25)
@@ -487,8 +487,10 @@ def main(argv=None):
                     help="link distance as a multiple of the spacing. 1.1 joins "
                          "face neighbours only; 1.8 also joins face diagonals")
     ap.add_argument("--centre", choices=["mean", "best", "weighted"],
-                    default="mean",
-                    help="how a cluster is reduced to one point")
+                    default="weighted",
+                    help="how a cluster is reduced to one point. 'weighted' is "
+                         "the default only in combination with a 1.5 A grid; at "
+                         "2.0 A it is indistinguishable from 'mean'.")
     ap.add_argument("--rank-clusters", choices=["size", "score", "mean-score"],
                     default="size",
                     help="how candidate clusters are ordered for top-k")

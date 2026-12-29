@@ -444,17 +444,33 @@ every ray blocked and a surface point almost none.
 **Where it lands.** 60 whole proteins, a candidate counting as a hit within 4 Å
 of a ligand heavy atom:
 
-| | top-1 | top-3 | top-5 | top-10 |
+| configuration | top-1 | top-3 | top-5 | top-10 |
 |---|---|---|---|---|
-| **keep 3% of points** | **0.417** | **0.600** | **0.717** | **0.817** |
-| keep 8% of points | 0.350 | 0.533 | 0.650 | 0.733 |
+| **1.5 Å grid, weighted centre** *(default)* | **0.500** | **0.725** | **0.800** | 0.875 |
+| 2.0 Å grid, weighted centre | 0.475 | 0.675 | 0.738 | 0.900 |
+| 2.0 Å grid, plain centroid | 0.463 | 0.662 | 0.738 | **0.912** |
+
+All three on the *same* 80 proteins, so the comparison is paired and far more
+sensitive than the spread between independent samples, which runs to about 0.06
+on top-3. The differences above are 3 to 5 proteins each.
+
+The gain is an **interaction**, which is why the sweep missed it. At 2.0 Å a
+weighted centroid is indistinguishable from a plain one — every difference is a
+single protein. At 1.5 Å it is worth 0.063 on top-3 and 0.062 on top-5, because
+a weighted mean needs enough points per cluster for the weights to resolve
+anything, and a coarse grid does not supply them. Neither change helps alone;
+together they do.
+
+The trade is real and goes the other way at top-10, 0.875 against 0.912. For a
+growing pipeline that starts a fragment in each of a few candidates, top-3 and
+top-5 are what matter, so the default takes it.
 
 Top-k is the right measure: a protein has several pockets and the ligand sits in
 one, so demanding the largest cluster be that one penalises a detector that
 offers it third — and a growing pipeline can start a fragment in each candidate
-and rank at the end. Keeping fewer points is better; widening the net from 3% to
-8% costs about 7 points at every k, because it merges distinct pockets into one
-sprawling cluster.
+and rank at the end. Keeping fewer points is also better; widening the net from
+3% to 8% costs about 7 points at every k, because it merges distinct pockets
+into one sprawling cluster.
 
 On single-site distance the measured score reaches 6.57 Å median against the
 centroid's 9.50 and lands within 2 Å on 30% of proteins against the centroid's
