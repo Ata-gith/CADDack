@@ -270,6 +270,64 @@ def molecular_probe_energy(points: np.ndarray, field: Field, probe: list,
     return best
 
 
+def cluster_indexed(points: np.ndarray, link: float) -> list[np.ndarray]:
+    """Single-linkage clusters as INDEX arrays, so scores can follow the points.
+
+    The distance-matrix version this replaces allocated n^2 and returned
+    coordinates only, which made it impossible to weight a cluster by the score
+    of its members or to rank clusters by anything but their size.
+    """
+    from scipy.spatial import cKDTree
+
+    n = len(points)
+    if not n:
+        return []
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    tree = cKDTree(points)
+    for i, j in tree.query_pairs(link):
+        a, b = find(i), find(j)
+        if a != b:
+            parent[a] = b
+    groups: dict = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return [np.array(v) for v in groups.values()]
+
+
+def cluster_centre(idx: np.ndarray, points: np.ndarray, scores: np.ndarray,
+                   how: str) -> np.ndarray:
+    """One representative point for a cluster.
+
+    "mean" is the plain centroid, which for a long or curved pocket can land
+    outside it -- between two lobes rather than in either. "best" returns the
+    highest-scoring member, which is always a real cavity point. "weighted"
+    pulls the centroid toward the favourable end.
+    """
+    if how == "best":
+        return points[idx[int(np.argmax(scores[idx]))]]
+    if how == "weighted":
+        w = scores[idx] - scores[idx].min() + 1e-9
+        return (points[idx] * w[:, None]).sum(axis=0) / w.sum()
+    return points[idx].mean(axis=0)
+
+
+def rank_clusters(groups: list[np.ndarray], scores: np.ndarray,
+                  how: str) -> list[np.ndarray]:
+    """Order clusters best first. Size alone ignores how good the points are."""
+    if how == "score":
+        return sorted(groups, key=lambda g: -scores[g].sum())
+    if how == "mean-score":
+        return sorted(groups, key=lambda g: -scores[g].mean())
+    return sorted(groups, key=len, reverse=True)
+
+
 def site_score(grid: np.ndarray, pocket: np.ndarray, z_pocket: list[int],
                burial_far: float = 12.0, reach: float = 20.0,
                density_radius: float = 8.0, probe: str | None = "benzene",
@@ -410,8 +468,19 @@ def main(argv=None):
     ap.add_argument("--near", type=float, default=3.0)
     ap.add_argument("--keep-frac", type=float, default=0.05,
                     help="fraction of grid points kept per probe type")
-    ap.add_argument("--link", type=float, default=2.0,
-                    help="single-linkage distance within one probe type")
+    ap.add_argument("--link", type=float, default=0.0,
+                    help="single-linkage distance; 0 derives it from the grid "
+                         "spacing via --link-scale, which is what you want when "
+                         "the spacing changes")
+    ap.add_argument("--link-scale", type=float, default=1.1,
+                    help="link distance as a multiple of the spacing. 1.1 joins "
+                         "face neighbours only; 1.8 also joins face diagonals")
+    ap.add_argument("--centre", choices=["mean", "best", "weighted"],
+                    default="mean",
+                    help="how a cluster is reduced to one point")
+    ap.add_argument("--rank-clusters", choices=["size", "score", "mean-score"],
+                    default="size",
+                    help="how candidate clusters are ordered for top-k")
     ap.add_argument("--merge", type=float, default=3.0,
                     help="distance at which clusters of different types are "
                          "called the same consensus site")
@@ -478,8 +547,9 @@ def main(argv=None):
                                     - pocket[None, :, :], axis=-1)
                 nb[sidx:sidx + 4096] = (dd <= args.burial_radius).sum(axis=1)
             grid = grid[np.argsort(-nb)[:args.max_grid]]
+        link_d = args.link if args.link else args.link_scale * args.spacing
         sites = consensus_sites(grid, pocket, z_pocket, args.keep_frac,
-                                args.link, args.merge)
+                                link_d, args.merge)
         if not sites:
             skipped += 1
             continue
@@ -496,10 +566,14 @@ def main(argv=None):
         sc = site_score(grid, pocket, z_pocket,
                         probe=None if args.probe == "atom" else args.probe)
         k_top = max(1, int(len(grid) * args.keep_frac))
-        top = grid[np.argsort(-sc)[:k_top]]
-        groups = cluster(top, args.link)
-        ranked = sorted(groups, key=len, reverse=True)
-        picked["score:largest"] = ranked[0].mean(axis=0)
+        order_top = np.argsort(-sc)[:k_top]
+        top, top_sc = grid[order_top], sc[order_top]
+        # Single linkage at a fixed distance is wrong when the spacing changes:
+        # at 2.0 A a 2.0 A link joins face-neighbours only, at 1.0 A it joins
+        # everything two steps away. Tie it to the lattice instead.
+        groups = cluster_indexed(top, link_d)
+        ranked = rank_clusters(groups, top_sc, args.rank_clusters)
+        picked["score:largest"] = cluster_centre(ranked[0], top, top_sc, args.centre)
         # And the single best point, to show whether clustering earns its place.
         picked["score:best-point"] = grid[int(np.argmax(sc))]
 
@@ -508,7 +582,8 @@ def main(argv=None):
         # cluster be that one understates a detector that offers it third. A de
         # novo pipeline can grow a fragment in each candidate and rank at the end.
         for kk in TOPK:
-            hit = any(nearest_dist(c.mean(axis=0), lig) < args.hit
+            hit = any(nearest_dist(cluster_centre(c, top, top_sc, args.centre),
+                                   lig) < args.hit
                       for c in ranked[:kk])
             topk_hits[kk] = topk_hits.get(kk, 0) + int(hit)
         topk_n += 1
