@@ -124,7 +124,32 @@ Benzene's $D_8$ spans −48 to +124 kcal/mol across this pocket. The positive en
 is not a binding energy; it is a ring that cannot be placed without overlapping
 the protein in any of its twelve orientations. That saturation is the signal.
 
-## 6. Where it stands
+## 6. Running it on your own PDB
+
+```bash
+python scripts/find_sites.py receptor.pdb --out sites.pdb --top 5
+```
+
+`sites.pdb` holds one dummy atom per candidate, B-factor carrying the score, so
+it loads straight into PyMOL or Chimera next to the structure.
+
+What happens between the file and the answer:
+
+1. **Read heavy atoms.** Waters are dropped — a probe may legitimately sit where
+   one did. HETATM records are skipped unless `--keep-hetatm`, because a
+   structure solved with its ligand still contains it, and leaving it in has the
+   detector find the hole the ligand is already sitting in.
+2. **Lay the lattice.** A regular grid at `--spacing` (2.0 Å) over the bounding
+   box plus a margin.
+3. **Carve the cavity.** Keep points at least 2.8 Å from every atom, so a probe
+   atom fits, and with at least 10 atoms within 8 Å, so the point is not out in
+   solvent. For a 1,976-atom protein that is 20,677 lattice points down to 3,756.
+4. **Score, keep, cluster, rank** — sections 3 and 4 above.
+
+The whole thing is geometry plus a reused scoring function; nothing is trained,
+so there is no model to load and no data to supply beyond the structure itself.
+
+## 7. Where it stands
 
 Roughly **top-3 0.70, top-10 0.90** on whole proteins, against about 0.90 at
 top-3 for dedicated pocket finders. Reproduce with
